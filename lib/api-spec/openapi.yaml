@@ -1,0 +1,3421 @@
+openapi: 3.1.0
+info:
+  # Do not change the title, if the title changes, the import paths will be broken
+  title: Api
+  version: 0.1.0
+  description: BERAHOST API specification. Customer API-key access is only available for explicitly marked customer-owned endpoints; authentication, admin, callback, session and excluded legacy operations are not accessible with API keys.
+servers:
+  - url: /api
+    description: Base API path
+tags:
+  - name: health
+    description: Health operations
+  - name: auth
+    description: Authentication
+  - name: bots
+    description: Bot marketplace
+  - name: deployments
+    description: Bot deployments
+  - name: coins
+    description: Coin economy
+  - name: payments
+    description: PayHero payments
+  - name: subscriptions
+    description: Subscription plans
+  - name: admin
+    description: Admin operations
+  - name: support
+    description: Support tickets
+  - name: apikeys
+    description: API key management
+  - name: customer-api
+    description: Customer-owned operations available to API keys
+  - name: notifications
+    description: Notifications
+
+paths:
+  /healthz:
+    get:
+      operationId: healthCheck
+      x-api-key-accessible: false
+      x-api-key-access: Public; API key not required
+      security: []
+      tags: [health]
+      summary: Health check
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  # AUTH
+  /auth/register:
+    post:
+      operationId: register
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Register new account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/login:
+    post:
+      operationId: login
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/me:
+    get:
+      operationId: getMe
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Get current user
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/profile:
+    put:
+      operationId: updateProfile
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Update display name, avatar, and phone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProfileBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/change-password:
+    post:
+      operationId: changePassword
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Change password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/logout:
+    post:
+      operationId: logout
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Logout
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  # BOTS
+  /bots:
+    get:
+      operationId: listBots
+      x-api-key-accessible: false
+      x-api-key-access: Public; API key not required
+      security: []
+      tags: [bots]
+      summary: List all available bots
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Bot"
+
+  /bots/{id}:
+    get:
+      operationId: getBot
+      x-api-key-accessible: false
+      x-api-key-access: Public; API key not required
+      security: []
+      tags: [bots]
+      summary: Get bot details
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # DEPLOYMENTS
+  /deployments:
+    get:
+      operationId: listDeployments
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: List user's deployments
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Deployment"
+    post:
+      operationId: createDeployment
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Deploy new bot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDeploymentBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /deployments/{id}:
+    get:
+      operationId: getDeployment
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Get deployment details
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+        "404":
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: deleteDeployment
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Delete deployment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /deployments/{id}/start:
+    post:
+      operationId: startDeployment
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Start stopped bot
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+
+  /deployments/{id}/stop:
+    post:
+      operationId: stopDeployment
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Stop running bot
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+
+  /deployments/{id}/env:
+    put:
+      operationId: updateDeploymentEnv
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Update deployment env vars (SESSION_ID locked)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateEnvBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deployment"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /deployments/{id}/logs:
+    get:
+      operationId: getDeploymentLogs
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [deployments]
+      summary: Get recent deployment logs
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BotLog"
+
+  # COINS
+  /coins/balance:
+    get:
+      operationId: getCoinBalance
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [coins]
+      summary: Get user coin balance
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CoinBalance"
+
+  /coins/transactions:
+    get:
+      operationId: listCoinTransactions
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [coins]
+      summary: List coin transaction history
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CoinTransaction"
+
+  /coins/redeem:
+    post:
+      operationId: redeemVoucher
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [coins]
+      summary: Redeem gift code or voucher
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RedeemVoucherBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RedeemResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /coins/daily-claim:
+    post:
+      operationId: claimDailyBonus
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [coins]
+      summary: Claim daily bonus coins
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DailyClaimResponse"
+        "400":
+          description: Already claimed today
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # PAYMENTS
+  /payments/initiate:
+    post:
+      operationId: initiatePayment
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [payments]
+      summary: Initiate STK push payment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitiatePaymentBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /payments/callback:
+    post:
+      operationId: paymentCallback
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [payments]
+      summary: PayHero webhook callback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /payments/history:
+    get:
+      operationId: listPayments
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [payments]
+      summary: List payment history
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PaymentTransaction"
+
+  # SUBSCRIPTIONS
+  /subscriptions/plans:
+    get:
+      operationId: listSubscriptionPlans
+      x-api-key-accessible: false
+      x-api-key-access: Public; API key not required
+      security: []
+      tags: [subscriptions]
+      summary: List available subscription plans
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SubscriptionPlan"
+
+  /subscriptions/status:
+    get:
+      operationId: getSubscriptionStatus
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [subscriptions]
+      summary: Get current subscription
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionStatus"
+
+  /subscriptions/subscribe:
+    post:
+      operationId: subscribeToPlan
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [subscriptions]
+      summary: Subscribe to plan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SubscribeBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  # NOTIFICATIONS
+  /notifications:
+    get:
+      operationId: listNotifications
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [notifications]
+      summary: List user notifications
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Notification"
+
+  /notifications/{id}/read:
+    post:
+      operationId: markNotificationRead
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [notifications]
+      summary: Mark notification as read
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  # SUPPORT
+  /support/tickets:
+    get:
+      operationId: listSupportTickets
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [support]
+      summary: List user's support tickets
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SupportTicket"
+    post:
+      operationId: createSupportTicket
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [support]
+      summary: Create support ticket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTicketBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SupportTicket"
+
+  /support/tickets/{id}/messages:
+    get:
+      operationId: getTicketMessages
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [support]
+      summary: Get ticket conversation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TicketMessage"
+    post:
+      operationId: replyToTicket
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [support]
+      summary: Reply to ticket
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketReplyBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketMessage"
+
+  # API KEYS
+  /api-keys:
+    get:
+      operationId: listApiKeys
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [apikeys]
+      summary: List API keys
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ApiKey"
+    post:
+      operationId: createApiKey
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [apikeys]
+      summary: Generate API key
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateApiKeyBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiKeyCreated"
+
+  /api-keys/{id}:
+    delete:
+      operationId: revokeApiKey
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      tags: [apikeys]
+      summary: Revoke API key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  # ADMIN
+  /admin/stats:
+    get:
+      operationId: getAdminStats
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Get admin dashboard stats
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminStats"
+
+  /admin/revenue-chart:
+    get:
+      operationId: getRevenueChart
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Get revenue chart data (last 30 days)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RevenueDataPoint"
+
+  /admin/users:
+    get:
+      operationId: adminListUsers
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List all users
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/User"
+
+  /admin/users/{id}/ban:
+    post:
+      operationId: adminBanUser
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Ban or unban user
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BanUserBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/users/{id}/coins:
+    post:
+      operationId: adminAdjustCoins
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Adjust user coin balance
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdjustCoinsBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/deployments:
+    get:
+      operationId: adminListDeployments
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List all deployments across all users
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AdminDeployment"
+
+  /admin/deployments/{id}/stop:
+    post:
+      operationId: adminStopDeployment
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Force stop any deployment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/bots:
+    get:
+      operationId: adminListBots
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List all bot templates
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Bot"
+    post:
+      operationId: adminCreateBot
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Create bot template
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBotBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+
+  /admin/bots/{id}:
+    put:
+      operationId: adminUpdateBot
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Update bot template
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBotBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Bot"
+    delete:
+      operationId: adminDeleteBot
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Delete bot template
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/vouchers:
+    get:
+      operationId: adminListVouchers
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List vouchers
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Voucher"
+    post:
+      operationId: adminCreateVoucher
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Create voucher
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateVoucherBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Voucher"
+
+  /admin/audit-logs:
+    get:
+      operationId: adminListAuditLogs
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List audit logs
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AuditLog"
+
+  /admin/settings:
+    get:
+      operationId: adminGetSettings
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Get platform settings
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+    post:
+      operationId: adminUpdateSettings
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Update platform settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/broadcasts:
+    post:
+      operationId: adminSendBroadcast
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Send mass notification to all users
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BroadcastBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /admin/support/tickets:
+    get:
+      operationId: adminListSupportTickets
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: List all support tickets
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SupportTicket"
+
+  /admin/support/tickets/{id}/reply:
+    post:
+      operationId: adminReplyToTicket
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Admin reply to ticket
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketReplyBody"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TicketMessage"
+
+  /admin/users/{id}/override-session:
+    post:
+      operationId: adminOverrideSession
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [admin]
+      summary: Admin override SESSION_ID (abuse cases only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OverrideSessionBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+
+  /payments/domain:
+    post:
+      operationId: payHeroDomainPayment
+      tags: [customer-api]
+      summary: "Pay pending owned domain order. JSON body: orderId and phone."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, phone]
+              properties:
+                orderId: { type: integer }
+                phone: { type: string, example: "254712345678" }
+      responses:
+        "200": { description: Payment initiated }
+        "400": { description: Invalid order or phone }
+        "502": { description: PayHero unavailable }
+  /deployments/{id}/clone:
+    post:
+      operationId: customerCloneDeployment
+      tags: [customer-api]
+      summary: "Clone an owned deployment without copying its session credential."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/metrics:
+    get:
+      operationId: getDeploymentMetrics
+      tags: [customer-api]
+      summary: "Read owned deployment metrics."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/logs/export:
+    get:
+      operationId: exportDeploymentLogs
+      tags: [customer-api]
+      summary: "Export owned logs as text or JSON."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/webhook:
+    put:
+      operationId: setDeploymentWebhook
+      tags: [customer-api]
+      summary: "Configure an owned deployment webhook."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/webhook/test:
+    post:
+      operationId: testDeploymentWebhook
+      tags: [customer-api]
+      summary: "Send a test webhook event."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/logs/stream:
+    get:
+      operationId: streamDeploymentLogs
+      tags: [customer-api]
+      summary: "Stream owned logs as server-sent events."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/phone:
+    post:
+      operationId: setDeploymentPhone
+      tags: [customer-api]
+      summary: "Set phone number for an owned deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/schedule:
+    get:
+      operationId: getDeploymentSchedule
+      tags: [customer-api]
+      summary: "Read owned restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    put:
+      operationId: saveDeploymentSchedule
+      tags: [customer-api]
+      summary: "Create or update daily restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    delete:
+      operationId: deleteDeploymentSchedule
+      tags: [customer-api]
+      summary: "Remove owned restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/logs/search:
+    get:
+      operationId: searchDeploymentLogs
+      tags: [customer-api]
+      summary: "Search owned deployment logs."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments:
+    get:
+      operationId: listWebDeployments
+      tags: [customer-api]
+      summary: "List owned web deployments."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    post:
+      operationId: createWebDeployment
+      tags: [customer-api]
+      summary: "Create web deployment; environment values are omitted from API-key deployment responses."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/scan:
+    post:
+      operationId: scanWebDeploymentRepo
+      tags: [customer-api]
+      summary: "Validate a public GitHub repository URL."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/{id}:
+    get:
+      operationId: getWebDeployment
+      tags: [customer-api]
+      summary: "Get owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    patch:
+      operationId: updateWebDeployment
+      tags: [customer-api]
+      summary: "Update owned web deployment branch and autoDeploy."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    delete:
+      operationId: deleteWebDeployment
+      tags: [customer-api]
+      summary: "Delete owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/{id}/start:
+    post:
+      operationId: startWebDeployment
+      tags: [customer-api]
+      summary: "Start owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/{id}/stop:
+    post:
+      operationId: stopWebDeployment
+      tags: [customer-api]
+      summary: "Stop owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/{id}/domains:
+    post:
+      operationId: createDomainOrder
+      tags: [customer-api]
+      summary: "Create owned domain order; verification token returned at creation only."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /web-deployments/domains/{id}/verify:
+    post:
+      operationId: verifyDomain
+      tags: [customer-api]
+      summary: "Verify paid domain TXT record; token must not be echoed by errors."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /marketplace/submissions:
+    get:
+      operationId: listOwnMarketplaceSubmissions
+      tags: [customer-api]
+      summary: "List own marketplace submissions."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /marketplace/submit:
+    post:
+      operationId: submitMarketplaceBot
+      tags: [customer-api]
+      summary: "Submit bot for marketplace review."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /payments/subscribe:
+    post:
+      operationId: payHeroSubscribe
+      tags: [customer-api]
+      summary: "Start PayHero subscription checkout. JSON body: plan and phone; returns message, transactionId, plan and amountKes."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /payments/domain:
+    post:
+      operationId: payHeroDomainPayment
+      tags: [customer-api]
+      summary: "Pay pending owned domain order. JSON body: orderId and phone."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /payments/status/{id}:
+    get:
+      operationId: getPaymentStatus
+      tags: [customer-api]
+      summary: "Get own transaction status."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /teams:
+    get:
+      operationId: listTeams
+      tags: [customer-api]
+      summary: "List owned/member teams; no invite codes or member email fields."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+    post:
+      operationId: createTeam
+      tags: [customer-api]
+      summary: "Create team; invite code is returned only in creation response."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /teams/join:
+    post:
+      operationId: joinTeam
+      tags: [customer-api]
+      summary: "Join a team with inviteCode."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /teams/{id}/members/{memberId}:
+    delete:
+      operationId: removeTeamMember
+      tags: [customer-api]
+      summary: "Remove member from owned team."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /teams/{id}/regenerate-invite:
+    post:
+      operationId: regenerateTeamInvite
+      tags: [customer-api]
+      summary: "Rotate invite code; returned only by owner operation."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /referrals/my:
+    get:
+      operationId: getMyReferrals
+      tags: [customer-api]
+      summary: "Read referral information."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /referrals/apply:
+    post:
+      operationId: applyReferral
+      tags: [customer-api]
+      summary: "Apply referral code; no rewards are part of this API contract."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /github/status:
+    get:
+      operationId: getGithubStatus
+      tags: [customer-api]
+      summary: "Read connected GitHub status without credentials."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /github/repos:
+    get:
+      operationId: listGithubRepos
+      tags: [customer-api]
+      summary: "Discover connected repositories."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /github/repos/branches:
+    get:
+      operationId: listGithubBranches
+      tags: [customer-api]
+      summary: "Discover connected repository branches."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+  /deployments/{id}/clone:
+    post:
+      operationId: customerCloneDeployment
+      tags: [customer-api]
+      summary: "Clone an owned deployment without copying its session credential."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/metrics:
+    get:
+      operationId: getDeploymentMetrics
+      tags: [customer-api]
+      summary: "Read owned deployment metrics."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/logs/export:
+    get:
+      operationId: exportDeploymentLogs
+      tags: [customer-api]
+      summary: "Export owned logs as text or JSON."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/webhook:
+    put:
+      operationId: setDeploymentWebhook
+      tags: [customer-api]
+      summary: "Configure an owned deployment webhook."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/webhook/test:
+    post:
+      operationId: testDeploymentWebhook
+      tags: [customer-api]
+      summary: "Send a test webhook event."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/logs/stream:
+    get:
+      operationId: streamDeploymentLogs
+      tags: [customer-api]
+      summary: "Stream owned logs as server-sent events."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/phone:
+    post:
+      operationId: setDeploymentPhone
+      tags: [customer-api]
+      summary: "Set phone number for an owned deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/schedule:
+    get:
+      operationId: getDeploymentSchedule
+      tags: [customer-api]
+      summary: "Read owned restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    put:
+      operationId: saveDeploymentSchedule
+      tags: [customer-api]
+      summary: "Create or update daily restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    delete:
+      operationId: deleteDeploymentSchedule
+      tags: [customer-api]
+      summary: "Remove owned restart schedule."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /deployments/{id}/logs/search:
+    get:
+      operationId: searchDeploymentLogs
+      tags: [customer-api]
+      summary: "Search owned deployment logs."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments:
+    get:
+      operationId: listWebDeployments
+      tags: [customer-api]
+      summary: "List owned web deployments."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    post:
+      operationId: createWebDeployment
+      tags: [customer-api]
+      summary: "Create web deployment; environment values are omitted from API-key deployment responses."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/scan:
+    post:
+      operationId: scanWebDeploymentRepo
+      tags: [customer-api]
+      summary: "Validate a public GitHub repository URL."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/{id}:
+    get:
+      operationId: getWebDeployment
+      tags: [customer-api]
+      summary: "Get owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    patch:
+      operationId: updateWebDeployment
+      tags: [customer-api]
+      summary: "Update owned web deployment branch and autoDeploy."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    delete:
+      operationId: deleteWebDeployment
+      tags: [customer-api]
+      summary: "Delete owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/{id}/start:
+    post:
+      operationId: startWebDeployment
+      tags: [customer-api]
+      summary: "Start owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/{id}/stop:
+    post:
+      operationId: stopWebDeployment
+      tags: [customer-api]
+      summary: "Stop owned web deployment."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/{id}/domains:
+    post:
+      operationId: createDomainOrder
+      tags: [customer-api]
+      summary: "Create owned domain order; verification token returned at creation only."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /web-deployments/domains/{id}/verify:
+    post:
+      operationId: verifyDomain
+      tags: [customer-api]
+      summary: "Verify paid domain TXT record; token must not be echoed by errors."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /marketplace/submissions:
+    get:
+      operationId: listOwnMarketplaceSubmissions
+      tags: [customer-api]
+      summary: "List own marketplace submissions."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /marketplace/submit:
+    post:
+      operationId: submitMarketplaceBot
+      tags: [customer-api]
+      summary: "Submit bot for marketplace review."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /payments/subscribe:
+    post:
+      operationId: payHeroSubscribe
+      tags: [customer-api]
+      summary: "Start PayHero subscription checkout. JSON body: plan and phone; returns message, transactionId, plan and amountKes."
+      x-api-key-accessible: true
+      x-api-key-scope: payments
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /payments/status/{id}:
+    get:
+      operationId: getPaymentStatus
+      tags: [customer-api]
+      summary: "Get own transaction status."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /teams:
+    get:
+      operationId: listTeams
+      tags: [customer-api]
+      summary: "List owned/member teams; no invite codes or member email fields."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    post:
+      operationId: createTeam
+      tags: [customer-api]
+      summary: "Create team; invite code is returned only in creation response."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /teams/join:
+    post:
+      operationId: joinTeam
+      tags: [customer-api]
+      summary: "Join a team with inviteCode."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /teams/{id}/members/{memberId}:
+    delete:
+      operationId: removeTeamMember
+      tags: [customer-api]
+      summary: "Remove member from owned team."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /teams/{id}/regenerate-invite:
+    post:
+      operationId: regenerateTeamInvite
+      tags: [customer-api]
+      summary: "Rotate invite code; returned only by owner operation."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /referrals/my:
+    get:
+      operationId: getMyReferrals
+      tags: [customer-api]
+      summary: "Read referral information."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /referrals/apply:
+    post:
+      operationId: applyReferral
+      tags: [customer-api]
+      summary: "Apply referral code; no rewards are part of this API contract."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /github/status:
+    get:
+      operationId: getGithubStatus
+      tags: [customer-api]
+      summary: "Read connected GitHub status without credentials."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /github/repos:
+    get:
+      operationId: listGithubRepos
+      tags: [customer-api]
+      summary: "Discover connected repositories."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+  /github/repos/branches:
+    get:
+      operationId: listGithubBranches
+      tags: [customer-api]
+      summary: "Discover connected repository branches."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+
+components:
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: "Send the key in the x-api-key header."
+    BearerApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: BERAHOST API key
+      description: "Send the same key as Authorization: Bearer bh_<key>."
+  schemas:
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+        - status
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
+
+    MessageResponse:
+      type: object
+      properties:
+        message:
+          type: string
+      required:
+        - message
+
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+        email:
+          type: string
+        displayName:
+          type: ["string", "null"]
+        avatarUrl:
+          type: ["string", "null"]
+        phone:
+          type: ["string", "null"]
+        coins:
+          type: integer
+        isVerified:
+          type: boolean
+        isBanned:
+          type: boolean
+        isAdmin:
+          type: boolean
+        referralCode:
+          type: ["string", "null"]
+        subscriptionPlan:
+          type: string
+        subscriptionExpiresAt:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - email
+        - coins
+        - isVerified
+        - isBanned
+        - isAdmin
+        - subscriptionPlan
+        - createdAt
+
+    AuthResponse:
+      type: object
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        message:
+          type: string
+      required:
+        - user
+        - message
+
+    RegisterBody:
+      type: object
+      properties:
+        email:
+          type: string
+        password:
+          type: string
+        phone:
+          type: ["string", "null"]
+        referralCode:
+          type: ["string", "null"]
+      required:
+        - email
+        - password
+
+    LoginBody:
+      type: object
+      properties:
+        email:
+          type: string
+        password:
+          type: string
+      required:
+        - email
+        - password
+
+    UpdateProfileBody:
+      type: object
+      properties:
+        displayName:
+          type: ["string", "null"]
+        avatarUrl:
+          type: ["string", "null"]
+        phone:
+          type: ["string", "null"]
+
+    ChangePasswordBody:
+      type: object
+      properties:
+        currentPassword:
+          type: string
+        newPassword:
+          type: string
+      required:
+        - currentPassword
+        - newPassword
+
+    Bot:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        repoUrl:
+          type: string
+        description:
+          type: ["string", "null"]
+        platform:
+          type: string
+        isFeatured:
+          type: boolean
+        requiredVars:
+          type: ["object", "null"]
+        optionalVars:
+          type: ["object", "null"]
+        sessionGuideUrl:
+          type: ["string", "null"]
+        systemDeps:
+          type: ["array", "null"]
+          items:
+            type: string
+        startCommand:
+          type: ["string", "null"]
+        version:
+          type: integer
+        createdAt:
+          type: string
+      required:
+        - id
+        - name
+        - repoUrl
+        - platform
+        - isFeatured
+        - version
+        - createdAt
+
+    CreateBotBody:
+      type: object
+      properties:
+        name:
+          type: string
+        repoUrl:
+          type: string
+        description:
+          type: ["string", "null"]
+        platform:
+          type: string
+        isFeatured:
+          type: boolean
+        requiredVars:
+          type: ["object", "null"]
+        optionalVars:
+          type: ["object", "null"]
+        sessionGuideUrl:
+          type: ["string", "null"]
+        systemDeps:
+          type: ["array", "null"]
+          items:
+            type: string
+        startCommand:
+          type: ["string", "null"]
+      required:
+        - name
+        - repoUrl
+        - platform
+
+    Deployment:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        botId:
+          type: integer
+        containerId:
+          type: ["string", "null"]
+        pid:
+          type: ["integer", "null"]
+        envVars:
+          type: ["object", "null"]
+        sessionIdLocked:
+          type: boolean
+        status:
+          type: string
+        platform:
+          type: ["string", "null"]
+        customName:
+          type: ["string", "null"]
+        lastActive:
+          type: ["string", "null"]
+        storageUsedMb:
+          type: integer
+        storageLimitMb:
+          type: integer
+        createdAt:
+          type: string
+        updatedAt:
+          type: ["string", "null"]
+        bot:
+          $ref: "#/components/schemas/Bot"
+      required:
+        - id
+        - userId
+        - botId
+        - sessionIdLocked
+        - status
+        - storageUsedMb
+        - storageLimitMb
+        - createdAt
+        - bot
+
+    AdminDeployment:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        botId:
+          type: integer
+        containerId:
+          type: ["string", "null"]
+        pid:
+          type: ["integer", "null"]
+        status:
+          type: string
+        platform:
+          type: ["string", "null"]
+        storageUsedMb:
+          type: integer
+        createdAt:
+          type: string
+        user:
+          type: object
+          properties:
+            email:
+              type: string
+          required:
+            - email
+        bot:
+          type: object
+          properties:
+            name:
+              type: string
+          required:
+            - name
+      required:
+        - id
+        - userId
+        - botId
+        - status
+        - storageUsedMb
+        - createdAt
+        - user
+        - bot
+
+    CreateDeploymentBody:
+      type: object
+      properties:
+        botId:
+          type: integer
+        envVars:
+          type: object
+        customName:
+          type: ["string", "null"]
+      required:
+        - botId
+        - envVars
+
+    UpdateEnvBody:
+      type: object
+      properties:
+        envVars:
+          type: object
+      required:
+        - envVars
+
+    BotLog:
+      type: object
+      properties:
+        id:
+          type: integer
+        deploymentId:
+          type: integer
+        logLine:
+          type: string
+        logType:
+          type: string
+        createdAt:
+          type: string
+      required:
+        - id
+        - deploymentId
+        - logLine
+        - logType
+        - createdAt
+
+    CoinBalance:
+      type: object
+      properties:
+        coins:
+          type: integer
+        streak:
+          type: integer
+        canClaimToday:
+          type: boolean
+      required:
+        - coins
+        - streak
+        - canClaimToday
+
+    CoinTransaction:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        amount:
+          type: integer
+        type:
+          type: string
+        reference:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - userId
+        - amount
+        - type
+        - createdAt
+
+    RedeemVoucherBody:
+      type: object
+      properties:
+        code:
+          type: string
+      required:
+        - code
+
+    RedeemResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        coinsAwarded:
+          type: integer
+        newBalance:
+          type: integer
+      required:
+        - message
+        - coinsAwarded
+        - newBalance
+
+    DailyClaimResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        coinsAwarded:
+          type: integer
+        streakDays:
+          type: integer
+        newBalance:
+          type: integer
+      required:
+        - message
+        - coinsAwarded
+        - streakDays
+        - newBalance
+
+    InitiatePaymentBody:
+      type: object
+      properties:
+        phone:
+          type: string
+        package:
+          type: string
+      required:
+        - phone
+        - package
+
+    PaymentResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        transactionId:
+          type: integer
+        package:
+          type: string
+        amountKes:
+          type: integer
+        coinsToAward:
+          type: integer
+      required:
+        - message
+        - transactionId
+        - package
+        - amountKes
+        - coinsToAward
+
+    PaymentTransaction:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        payheroTxnId:
+          type: ["string", "null"]
+        phone:
+          type: ["string", "null"]
+        amountKes:
+          type: ["integer", "null"]
+        coinsAwarded:
+          type: ["integer", "null"]
+        package:
+          type: ["string", "null"]
+        status:
+          type: string
+        createdAt:
+          type: string
+      required:
+        - id
+        - userId
+        - status
+        - createdAt
+
+    SubscriptionPlan:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        priceKes:
+          type: integer
+        coinsPerMonth:
+          type: integer
+        maxBots:
+          type: ["integer", "null"]
+        features:
+          type: array
+          items:
+            type: string
+      required:
+        - id
+        - name
+        - priceKes
+        - coinsPerMonth
+        - features
+
+    SubscriptionStatus:
+      type: object
+      properties:
+        plan:
+          type: string
+        expiresAt:
+          type: ["string", "null"]
+        isActive:
+          type: boolean
+        coinsThisMonth:
+          type: integer
+      required:
+        - plan
+        - isActive
+        - coinsThisMonth
+
+    SubscribeBody:
+      type: object
+      properties:
+        plan:
+          type: string
+        phone:
+          type: string
+      required:
+        - plan
+        - phone
+
+    Notification:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        title:
+          type: string
+        message:
+          type: string
+        isRead:
+          type: boolean
+        createdAt:
+          type: string
+      required:
+        - id
+        - userId
+        - title
+        - message
+        - isRead
+        - createdAt
+
+    SupportTicket:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        subject:
+          type: string
+        status:
+          type: string
+        priority:
+          type: string
+        adminReply:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+        closedAt:
+          type: ["string", "null"]
+      required:
+        - id
+        - userId
+        - subject
+        - status
+        - priority
+        - createdAt
+
+    CreateTicketBody:
+      type: object
+      properties:
+        subject:
+          type: string
+        message:
+          type: string
+        priority:
+          type: string
+      required:
+        - subject
+        - message
+
+    TicketMessage:
+      type: object
+      properties:
+        id:
+          type: integer
+        ticketId:
+          type: integer
+        userId:
+          type: integer
+        message:
+          type: string
+        isAdmin:
+          type: boolean
+        createdAt:
+          type: string
+      required:
+        - id
+        - ticketId
+        - userId
+        - message
+        - isAdmin
+        - createdAt
+
+    TicketReplyBody:
+      type: object
+      properties:
+        message:
+          type: string
+      required:
+        - message
+
+    ApiKey:
+      type: object
+      properties:
+        id:
+          type: integer
+        userId:
+          type: integer
+        name:
+          type: ["string", "null"]
+        scopes:
+          type: ["array", "null"]
+          items:
+            type: string
+        lastUsed:
+          type: ["string", "null"]
+        expiresAt:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - userId
+        - createdAt
+
+    CreateApiKeyBody:
+      type: object
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        expiresAt:
+          type: ["string", "null"]
+      required:
+        - name
+
+    ApiKeyCreated:
+      type: object
+      properties:
+        id:
+          type: integer
+        key:
+          type: string
+        name:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - key
+        - createdAt
+
+    AdminStats:
+      type: object
+      properties:
+        totalUsers:
+          type: integer
+        activeBots:
+          type: integer
+        coinsInCirculation:
+          type: integer
+        todayRevenue:
+          type: integer
+        totalDeployments:
+          type: integer
+        openTickets:
+          type: integer
+      required:
+        - totalUsers
+        - activeBots
+        - coinsInCirculation
+        - todayRevenue
+        - totalDeployments
+        - openTickets
+
+    RevenueDataPoint:
+      type: object
+      properties:
+        date:
+          type: string
+        revenue:
+          type: integer
+      required:
+        - date
+        - revenue
+
+    BanUserBody:
+      type: object
+      properties:
+        banned:
+          type: boolean
+        reason:
+          type: ["string", "null"]
+      required:
+        - banned
+
+    AdjustCoinsBody:
+      type: object
+      properties:
+        amount:
+          type: integer
+        reason:
+          type: string
+      required:
+        - amount
+        - reason
+
+    Voucher:
+      type: object
+      properties:
+        id:
+          type: integer
+        code:
+          type: string
+        coinValue:
+          type: integer
+        maxUses:
+          type: integer
+        usedCount:
+          type: integer
+        expiresAt:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - code
+        - coinValue
+        - maxUses
+        - usedCount
+        - createdAt
+
+    CreateVoucherBody:
+      type: object
+      properties:
+        code:
+          type: string
+        coinValue:
+          type: integer
+        maxUses:
+          type: integer
+        expiresAt:
+          type: ["string", "null"]
+      required:
+        - code
+        - coinValue
+        - maxUses
+
+    AuditLog:
+      type: object
+      properties:
+        id:
+          type: integer
+        adminId:
+          type: integer
+        action:
+          type: string
+        details:
+          type: ["object", "null"]
+        ipAddress:
+          type: ["string", "null"]
+        createdAt:
+          type: string
+      required:
+        - id
+        - adminId
+        - action
+        - createdAt
+
+    BroadcastBody:
+      type: object
+      properties:
+        title:
+          type: string
+        message:
+          type: string
+      required:
+        - title
+        - message
+
+    OverrideSessionBody:
+      type: object
+      properties:
+        deploymentId:
+          type: integer
+        newSessionId:
+          type: string
+        reason:
+          type: string
+      required:
+        - deploymentId
+        - newSessionId
+        - reason
