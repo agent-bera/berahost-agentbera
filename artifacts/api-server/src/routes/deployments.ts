@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, deploymentsTable, botsTable, botLogsTable, usersTable } from "@workspace/db";
-import { eq, and, desc, count, sql } from "drizzle-orm";
+import { eq, and, desc, count, sql, inArray } from "drizzle-orm";
 
 import { requireAuth, requireAny } from "../middlewares/requireAuth";
 import { startBotProcess, stopBotProcess, getPairingCode, clearPairingCode } from "../lib/botProcess";
@@ -8,6 +8,7 @@ import { hashSessionId } from "../lib/auth";
 import { serializeBot } from "./bots";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
 import { redactLogSecrets } from "../lib/redact";
+import { isActiveDeploymentStatus, isValidEnvKey, parsePsMetrics } from "../lib/deploymentStatus";
 
 const router = Router();
 
@@ -59,9 +60,15 @@ router.post("/deployments", requireAny("write"), async (req, res): Promise<void>
   const user = (req as any).user;
   const { botId, envVars, customName } = req.body;
 
-  if (!botId || !envVars) {
+  if (!botId || !envVars || typeof envVars !== "object" || Array.isArray(envVars)) {
     res.status(400).json({ error: "botId and envVars are required" });
     return;
+  }
+  for (const [key, value] of Object.entries(envVars)) {
+    if (!isValidEnvKey(key) || typeof value !== "string") {
+      res.status(400).json({ error: `Invalid environment variable: ${key}` });
+      return;
+    }
   }
   const deploymentName = typeof customName === "string" ? customName.trim() : "";
   if (deploymentName.length > 100) {
@@ -160,8 +167,8 @@ router.post("/deployments/:id/start", requireAny("write"), async (req, res): Pro
     return;
   }
 
-  if (dep.status === "running") {
-    res.status(400).json({ error: "Bot is already running" });
+  if (isActiveDeploymentStatus(dep.status)) {
+    res.status(400).json({ error: dep.status === "deploying" ? "Bot is already deploying" : "Bot is already running" });
     return;
   }
 
@@ -173,10 +180,12 @@ router.post("/deployments/:id/start", requireAny("write"), async (req, res): Pro
   const plan = deploymentPlan(dbUser);
   const limit = plan.maxBots;
 
+  // Deploying bots occupy a slot too — counting only "running" let users
+  // exceed their plan by starting several bots during install.
   const [{ runningCount }] = await db
     .select({ runningCount: count() })
     .from(deploymentsTable)
-    .where(and(eq(deploymentsTable.userId, user.id), eq(deploymentsTable.status, "running")));
+    .where(and(eq(deploymentsTable.userId, user.id), inArray(deploymentsTable.status, ["running", "deploying"])));
 
   if (runningCount >= limit) {
     res.status(403).json({
@@ -190,15 +199,18 @@ router.post("/deployments/:id/start", requireAny("write"), async (req, res): Pro
   const [bot] = await db.select().from(botsTable).where(eq(botsTable.id, dep.botId));
   const envVars = (dep.envVars as Record<string, string>) || {};
 
+  // Mark deploying BEFORE starting: updating after the (unawaited) start
+  // raced with startBotProcess and could overwrite a crashed/running
+  // status back to "deploying", leaving the deployment stuck there.
+  const [updated] = await db
+    .update(deploymentsTable)
+    .set({ status: "deploying", pid: null, updatedAt: new Date() })
+    .where(eq(deploymentsTable.id, id))
+    .returning();
+
   startBotProcess(dep.id, bot.repoUrl, envVars).catch((err) => {
     req.log.error({ err, deploymentId: dep.id }, "Bot start failed");
   });
-
-  const [updated] = await db
-    .update(deploymentsTable)
-    .set({ status: "deploying", updatedAt: new Date() })
-    .where(eq(deploymentsTable.id, id))
-    .returning();
 
   res.json(serializeDeployment(updated, bot, Boolean((req as any).apiKey)));
 });
@@ -224,6 +236,16 @@ router.put("/deployments/:id/env", requireAny("write"), async (req, res): Promis
   const user = (req as any).user;
   const id = parseInt(Array.isArray(req.params.id) ? req.params.id[0] : req.params.id, 10);
   const { envVars } = req.body;
+  if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) {
+    res.status(400).json({ error: "envVars object is required" });
+    return;
+  }
+  for (const [key, value] of Object.entries(envVars)) {
+    if (!isValidEnvKey(key) || typeof value !== "string") {
+      res.status(400).json({ error: `Invalid environment variable: ${key}` });
+      return;
+    }
+  }
 
   const [dep] = await db.select().from(deploymentsTable).where(and(eq(deploymentsTable.id, id), eq(deploymentsTable.userId, user.id)));
   if (!dep) {
@@ -371,13 +393,10 @@ router.get("/deployments/:id/metrics", requireAny("read"), async (req, res): Pro
   if (dep.pid && dep.status === "running") {
     try {
       const { execSync } = await import("child_process");
-      const out = execSync(`ps -p ${dep.pid} -o %cpu=,rss=,nlwp= 2>/dev/null`).toString().trim();
-      if (out) {
-        const [c, m, t] = out.split(/\s+/).map(Number);
-        cpu     = +(c || 0).toFixed(1);
-        memMb   = Math.round((m || 0) / 1024);
-        threads = t || 0;
-      }
+      // Measure the whole process group (bash leader + node children);
+      // the leader alone reports ~0 MB for a live bot.
+      const out = execSync(`ps -g ${dep.pid} -o %cpu=,rss=,nlwp= 2>/dev/null`).toString().trim();
+      ({ cpu, memMb, threads } = parsePsMetrics(out));
     } catch { /* process not found */ }
   }
 
