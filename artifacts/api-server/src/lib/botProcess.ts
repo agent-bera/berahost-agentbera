@@ -5,6 +5,7 @@ import fs from "fs/promises";
 import { db, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
+import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile } from "./deploymentStatus";
 
 /** Strip ANSI/VT100 escape codes so terminal colours show as plain text in the log viewer */
 function stripAnsi(str: string): string {
@@ -391,13 +392,12 @@ function clearWatchdog(deploymentId: number) {
 //
 //   Bonus: the same port is always assigned to the same deployment even across
 //   server restarts, so `fuser -k` (see below) reliably cleans up zombies.
-const PORT_START  = 3100;
-const PORT_RANGE  = 5000; // dep_0 → 3100, dep_4999 → 8099 (non-overlapping with system ports)
+const PORT_RANGE  = 5000; // dep_0 → 3100, dep_4999 → 8099 (non-overlapping with system ports); formula in deploymentStatus.ts
 const allocatedPorts = new Map<number, number>(); // deploymentId → port
 
 function allocatePort(deploymentId: number): number {
   // Always use the same formula — idempotent across restarts.
-  const port = PORT_START + (deploymentId % PORT_RANGE);
+  const port = botPortForDeployment(deploymentId);
   allocatedPorts.set(deploymentId, port);
   return port;
 }
@@ -587,10 +587,11 @@ export async function startBotProcess(
   intentionallyStopped.delete(deploymentId);
   stopRequested.delete(deploymentId);
 
-  // Update status to deploying
+  // Update status to deploying. Clear any stale PID so the dashboard never
+  // shows a PID/uptime for a bot that is still cloning/installing.
   await db
     .update(deploymentsTable)
-    .set({ status: "deploying", updatedAt: new Date() })
+    .set({ status: "deploying", pid: null, updatedAt: new Date() })
     .where(eq(deploymentsTable.id, deploymentId));
 
   await emitLog(deploymentId, `[BERAHOST] Deploying bot...`, "info");
@@ -637,9 +638,7 @@ export async function startBotProcess(
     const botPort = allocatePort(deploymentId);
 
     // Write .env file so the bot and any child process managers can read it
-    const envContent = Object.entries({ ...envVars, PORT: String(botPort) })
-      .map(([k, v]) => `${k}=${v}`)
-      .join("\n");
+    const envContent = formatEnvFile({ ...envVars, PORT: String(botPort) });
     await fs.writeFile(path.join(deployPath, ".env"), envContent);
 
     // Kill any stale PM2 daemon from a previous run (old default PM2 home)
@@ -834,7 +833,7 @@ export async function startBotProcess(
       sharpFixFn,
       heartbeatCmd,
       `if [ "$BERAHOST_CACHE_HIT" = "1" ]; then`,
-      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
+      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
       // Integrity check — verify that key modules actually resolve correctly.
       // Checks ONLY modules listed in the bot's own package.json so that bots
       // that don't have (e.g.) fs-extra never fail the check spuriously.
@@ -857,7 +856,7 @@ export async function startBotProcess(
       // "Exit handler never called!" even with --ignore-scripts, leaving
       // @whiskeysockets/baileys uninstalled. pnpm does not have this bug,
       // is faster (content-addressable store), and handles peer deps cleanly.
-      `    ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
+      `    ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
       `    __bh_fix_sharp`,
       `  fi`,
       // Always verify sharp's native binary after a cache-hit install.
@@ -871,7 +870,7 @@ export async function startBotProcess(
       `  rm -rf node_modules 2>/dev/null || true`,
       // Same rationale: pnpm instead of npm, explicit public registry to avoid
       // Replit's package-firewall.replit.local proxy (EAI_AGAIN in production).
-      `  ${npmInstallEnv}pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
+      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
       `  __bh_fix_sharp`,
       `fi`,
       heartbeatStop,
@@ -1220,7 +1219,7 @@ for (const candidate of candidates) {
       // alive.  `fuser -k {port}/tcp` sends SIGKILL to every process with that
       // TCP socket open; we then sleep 300 ms so the OS reclaims the port.
       `if command -v fuser >/dev/null 2>&1; then fuser -k ${botPort}/tcp >/dev/null 2>&1 || true; sleep 0.3; fi`,
-      `echo "[BERAHOST] Launching bot..."`,
+      `echo "${BOT_LAUNCH_MARKER}"`,
       startCmd,
     ].join("\n")], {
       cwd: deployPath,
@@ -1257,6 +1256,10 @@ for (const candidate of candidates) {
 
     runningProcesses.set(deploymentId, botProcess);
     let processOutputTail = "";
+    // The spawned bash first restores cache, runs npm install and patches —
+    // the bot itself only starts after the launch marker. Status stays
+    // "deploying" (no PID/uptime) until that line is seen.
+    let launchMarkerSeen = false;
 
     // Release the double-deploy guard now that the process is running
     startingDeployments.delete(deploymentId);
@@ -1272,6 +1275,18 @@ for (const candidate of candidates) {
         const clean = stripAnsi(line);
         processOutputTail = `${processOutputTail}\n${clean}`.trim().slice(-4000);
         await emitLog(deploymentId, clean, "stdout").catch(() => {});
+
+        if (!launchMarkerSeen && isBotLaunchLine(clean)) {
+          launchMarkerSeen = true;
+          // Bot process is actually starting now — flip to running and stamp
+          // PID/uptime from this moment, not from spawn/install time.
+          await db
+            .update(deploymentsTable)
+            .set({ pid: botProcess.pid, status: "running", lastActive: new Date(), updatedAt: new Date() })
+            .where(eq(deploymentsTable.id, deploymentId))
+            .catch((e) => logger.error({ e, deploymentId }, "DB update to running status failed"));
+          await emitLog(deploymentId, `[BERAHOST] Bot started with PID ${botProcess.pid}`, "info").catch(() => {});
+        }
 
         const lower = clean.toLowerCase();
 
@@ -1682,13 +1697,10 @@ for (const candidate of candidates) {
       pendingRestartTimers.set(deploymentId, restartTimer);
     });
 
-    // Update DB with PID and running status
-    await db
-      .update(deploymentsTable)
-      .set({ pid: botProcess.pid, status: "running", lastActive: new Date(), updatedAt: new Date() })
-      .where(eq(deploymentsTable.id, deploymentId));
-
-    await emitLog(deploymentId, `[BERAHOST] Bot started with PID ${botProcess.pid}`, "info");
+    // NOTE: status intentionally stays "deploying" here. The spawned shell
+    // still has to restore cache + npm install + patch before exec'ing the
+    // bot; the stdout handler flips to "running" on the launch marker.
+    await emitLog(deploymentId, `[BERAHOST] Deploying (installer PID ${botProcess.pid}) — status becomes running when the bot launches.`, "info");
 
     // Close the narrow race between the pre-spawn check and process registration.
     if (stopRequested.has(deploymentId)) {
@@ -1735,6 +1747,20 @@ export async function stopBotProcess(deploymentId: number): Promise<void> {
   if (!proc?.pid) {
     const [row] = await db.select({ pid: deploymentsTable.pid }).from(deploymentsTable).where(eq(deploymentsTable.id, deploymentId));
     persistedPid = row?.pid ?? null;
+    // PID-reuse guard: after an API-server restart the persisted PID may have
+    // been recycled by an unrelated process group. Only kill it if it still
+    // belongs to this deployment's directory.
+    if (persistedPid) {
+      try {
+        const cwd = await fs.readlink(`/proc/${persistedPid}/cwd`);
+        if (!cwd.includes(`berahost_dep_${deploymentId}`)) {
+          logger.warn({ deploymentId, persistedPid, cwd }, "Persisted PID no longer belongs to this deployment — not killing");
+          persistedPid = null;
+        }
+      } catch {
+        persistedPid = null; // process already gone
+      }
+    }
   }
 
   const pgid = proc?.pid ?? persistedPid;
@@ -1765,7 +1791,7 @@ export async function stopBotProcess(deploymentId: number): Promise<void> {
 
   // Port-based fallback: kill any orphaned process still holding the bot port
   // (covers cases where runningProcesses was lost after an API server restart).
-  const botPort = PORT_START + deploymentId;
+  const botPort = botPortForDeployment(deploymentId);
   try {
     execSync(`fuser -k ${botPort}/tcp 2>/dev/null || true`);
   } catch { /* fuser not available or nothing on port */ }
