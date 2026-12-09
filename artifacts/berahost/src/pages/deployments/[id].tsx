@@ -141,7 +141,7 @@ export default function DeploymentConsole() {
   const { data: metrics, refetch: refetchMetrics } = useQuery({
     queryKey: ["deployment-metrics", deploymentId],
     queryFn: () => apiFetch(`/deployments/${deploymentId}/metrics`).then(r => r.json()),
-    refetchInterval: deployment?.status === "running" ? 5000 : false,
+    refetchInterval: deployment?.status === "running" || deployment?.status === "deploying" ? 5000 : false,
     enabled: !!deploymentId,
   });
 
