@@ -5,7 +5,7 @@ import fs from "fs/promises";
 import { db, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
-import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile } from "./deploymentStatus";
+import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
 
 /** Strip ANSI/VT100 escape codes so terminal colours show as plain text in the log viewer */
 function stripAnsi(str: string): string {
@@ -1236,14 +1236,10 @@ for (const candidate of candidates) {
           `--require ${node24ShimPath}`,
           envVars["NODE_OPTIONS"] ?? process.env.NODE_OPTIONS ?? "",
         ].filter(Boolean).join(" "),
-        // Isolate bot from BERAHOST's database — bots use their own local SQLite
-        // This prevents bot tables from polluting the BERAHOST production database
-        DATABASE_URL: undefined as any,
-        PGHOST: undefined as any,
-        PGPORT: undefined as any,
-        PGUSER: undefined as any,
-        PGPASSWORD: undefined as any,
-        PGDATABASE: undefined as any,
+        // Isolate bot from BERAHOST's own database: platform DATABASE_URL/PG*
+        // never leak in, but a value the user explicitly set on the
+        // deployment is theirs and passes through.
+        ...(userDatabaseEnv(envVars) as Record<string, string>),
         BASE_PATH: undefined as any,
       },
       detached: true,   // makes bash a process-group leader so we can kill the whole tree
