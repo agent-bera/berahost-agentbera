@@ -22,14 +22,14 @@
     "drizzle-orm": "catalog:",
     "express": "^5",
     "express-session": "^1.19.0",
-    "multer": "^2.2.0",
+    "multer": "^2.5.0",
     "pino": "^9",
     "pino-http": "^10",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.3",
+    "socket.io": "^4.8.4",
     "zod": "catalog:",
     "@sparticuz/chromium": "^126.0.0",
-    "puppeteer-core": "^22.15.0"
+    "puppeteer-core": "^26.1.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
