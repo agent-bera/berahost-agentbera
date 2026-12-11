@@ -4,7 +4,11 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireAny } from "../middlewares/requireAuth";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
 import { decryptGithubToken, withRequestOrigin } from "../lib/github";
-import { runAgentBuild, runAgentEdit } from "../lib/agentBuild";
+import { runAgentBuild, runAgentEdit, planAgentBuild, requestBuildCancel } from "../lib/agentBuild";
+import { listBuildActivity, countBuildActivity } from "../lib/agentBuildActivity";
+import { agentBuildCreateLimit } from "../lib/agentBuildLimits";
+import { replayBuildEvents, subscribeBuildEvents } from "../lib/agentBuildEvents";
+import { elapsedMsBetween } from "../lib/agentActivityEvidence";
 import { assertPublicUrl } from "../lib/agentExplore";
 import { startWebDeployment } from "../lib/webProcess";
 import { logger } from "../lib/logger";
@@ -35,11 +39,17 @@ function serialize(build: any, deployment?: { slug: string; status: string } | n
   const liveCheck = build.liveCheck && typeof build.liveCheck === "object"
     ? { ...build.liveCheck, url: withRequestOrigin(build.liveCheck.url, req) }
     : build.liveCheck ?? null;
+  // Real elapsed "worked for" time, from the row's own timestamps:
+  // finished builds measure createdAt -> updatedAt; a build still
+  // running measures createdAt -> now. The web timer uses this value
+  // for finished builds instead of recomputing from clocks.
+  const status = live && ["deploying", "verifying"].includes(build.status) ? "live" : build.status;
+  const finished = ["live", "failed", "cancelled"].includes(status);
   return {
     id: build.id,
     prompt: build.prompt,
     name: build.name,
-    status: live && ["deploying", "verifying"].includes(build.status) ? "live" : build.status,
+    status,
     error: build.error,
     plan: build.plan ?? null,
     // Only the variable NAMES are ever returned — values are secrets and
@@ -57,7 +67,8 @@ function serialize(build: any, deployment?: { slug: string; status: string } | n
     deploymentStatus: deployment?.status ?? null,
     publicUrl: deployment ? withRequestOrigin(publicUrl(deployment.slug), req) : null,
     createdAt: build.createdAt?.toISOString?.() ?? build.createdAt,
-    updatedAt: build.updatedAt?.toISOString?.() ?? null
+    updatedAt: build.updatedAt?.toISOString?.() ?? null,
+    elapsedMs: elapsedMsBetween(build.createdAt, finished ? build.updatedAt : null, new Date())
   };
 }
 
@@ -75,6 +86,97 @@ router.get("/agent-bera/builds", requireAny("read"), async (req, res): Promise<v
   res.json(builds.map(b => serialize(b, b.webDeploymentId ? deps.get(b.webDeploymentId) : null, req)));
 });
 
+// Task detail: one build with its evidence count, so a client can open a
+// task without listing everything.
+router.get("/agent-bera/builds/:id", requireAny("read"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  const deps = await deploymentsById(build.webDeploymentId ? [build.webDeploymentId] : []);
+  const activityCount = await countBuildActivity(build.id).catch(() => 0);
+  res.json({ ...serialize(build, build.webDeploymentId ? deps.get(build.webDeploymentId) : null, req), activityCount });
+});
+
+// Activity log: the build's structured evidence rows (command + exit
+// code + duration + files touched), oldest first, plus the real elapsed
+// "worked for" time. This is the durable record the live stream replays
+// from after a restart — the stream itself is in-process only.
+router.get("/agent-bera/builds/:id/activity", requireAny("read"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  const activities = await listBuildActivity(build.id);
+  const finished = ["live", "failed", "cancelled"].includes(build.status);
+  res.json({
+    buildId: build.id,
+    status: build.status,
+    elapsedMs: elapsedMsBetween(build.createdAt, finished ? build.updatedAt : null, new Date()),
+    activities,
+  });
+});
+
+// SSE auth fallback, this route only: EventSource cannot set request
+// headers, so an API-key client may pass ?apiKey= — the key is copied
+// into the x-api-key header BEFORE requireAny runs, and is resolved by
+// the exact same lookup as the header. Session-cookie clients (the web
+// app) and header clients are unaffected. Prefer the header; the query
+// form exists only because EventSource gives no other way to send a key.
+function sseApiKeyFallback(req: any, _res: any, next: () => void): void {
+  const q = req.query?.apiKey;
+  if (!req.session?.userId && !req.headers["x-api-key"] && !req.headers["authorization"] && typeof q === "string" && q) {
+    req.headers["x-api-key"] = q;
+  }
+  next();
+}
+
+// Live event stream (SSE): plan, command started/finished with exit
+// code, file read/written, test/build results, error, publish, deploy,
+// live URL — emitted as the agent does them, not polled. Reconnect
+// resume: pass ?lastEventId=<id> (or the Last-Event-ID header, which
+// EventSource sends automatically) and the server replays buffered
+// events with a higher id before streaming live ones. A 15s heartbeat
+// comment keeps idle connections and proxies from closing the stream.
+// Auth: session cookie, x-api-key / Authorization: Bearer header, or
+// ?apiKey= (see sseApiKeyFallback). Scope: read.
+router.get("/agent-bera/builds/:id/events", sseApiKeyFallback, requireAny("read"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  const rawLast = (req.query as any)?.lastEventId ?? req.headers["last-event-id"];
+  const lastEventId = Number(Array.isArray(rawLast) ? rawLast[0] : rawLast);
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  const send = (event: { id: number; type: string; data: Record<string, unknown> }) => {
+    res.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify({ buildId: id, ...event.data })}\n\n`);
+  };
+  // Resume: replay what this process buffered after the client's last id.
+  for (const event of replayBuildEvents(id, Number.isFinite(lastEventId) ? lastEventId : 0)) send(event);
+  // Snapshot: a fresh subscriber with nothing buffered still learns the
+  // current state immediately instead of waiting for the next step.
+  // Sent directly (not published): it is a read-time snapshot, not a
+  // recorded step, so it must not enter the replay buffer.
+  if (!Number.isFinite(lastEventId) || lastEventId <= 0) {
+    send({ id: 0, type: "status", data: { status: build.status, snapshot: true } });
+  }
+  const unsubscribe = subscribeBuildEvents(id, (event) => {
+    try { send(event); } catch { /* client gone — close handler cleans up */ }
+  });
+  const heartbeat = setInterval(() => {
+    try { res.write(": heartbeat\n\n"); } catch { /* client gone */ }
+  }, 15000);
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
 // Shared env-var validation: an object of KEY: value pairs, names like
 // shell identifiers, values capped. Returns null + message on bad input.
 function validateEnvVars(raw: unknown): { envVars: Record<string, string> } | { error: string } {
@@ -90,7 +192,7 @@ function validateEnvVars(raw: unknown): { envVars: Record<string, string> } | { 
   return { envVars };
 }
 
-router.post("/agent-bera/builds", requireAny("write"), async (req, res): Promise<void> => {
+router.post("/agent-bera/builds", requireAny("write"), agentBuildCreateLimit, async (req, res): Promise<void> => {
   const user = (req as any).user;
   const entitlement = await activeUser(user.id);
   if (!entitlement) { res.status(402).json({ error: "An active monthly subscription is required before Agent Bera can build for you." }); return; }
@@ -102,9 +204,11 @@ router.post("/agent-bera/builds", requireAny("write"), async (req, res): Promise
 
   // Capacity: finished deployments plus builds already in flight must stay
   // within the plan's web-app allowance — a build becomes a deployment.
+  // Awaiting-confirmation builds reserve a slot too: confirming one
+  // immediately becomes a deployment.
   const existing = await db.select({ id: webDeploymentsTable.id }).from(webDeploymentsTable).where(eq(webDeploymentsTable.userId, user.id));
   const inFlight = await db.select({ id: agentBuildsTable.id }).from(agentBuildsTable)
-    .where(and(eq(agentBuildsTable.userId, user.id), inArray(agentBuildsTable.status, ["planning", "generating", "testing", "publishing", "deploying", "verifying"])));
+    .where(and(eq(agentBuildsTable.userId, user.id), inArray(agentBuildsTable.status, ["awaiting_confirm", "planning", "generating", "testing", "publishing", "deploying", "verifying"])));
   if (existing.length + inFlight.length >= entitlement.plan.maxWebApps) {
     res.status(403).json({ error: `${entitlement.plan.name} supports up to ${entitlement.plan.maxWebApps} web apps.`, limit: entitlement.plan.maxWebApps });
     return;
@@ -129,9 +233,64 @@ router.post("/agent-bera/builds", requireAny("write"), async (req, res): Promise
   }
 
   const name = prompt.replace(/\s+/g, " ").slice(0, 60);
-  const [build] = await db.insert(agentBuildsTable).values({ userId: user.id, prompt, name, status: "planning", envVars, builtinDb, apiUrl } as any).returning();
-  runAgentBuild(build.id).catch((err) => logger.error({ err, buildId: build.id }, "Agent Bera build crashed"));
+  // Confirm-first: a build is NOT executed on creation unless the caller
+  // explicitly confirms it (confirm: true — the caller's own approval,
+  // e.g. an automation that already showed the user the plan). The
+  // default path plans only and stops at "awaiting_confirm": the user
+  // reads the plan (resources + endpoints) and confirms with
+  // POST /builds/:id/confirm before anything is generated, tested,
+  // published to GitHub or deployed. Nothing destructive happens
+  // before that confirmation.
+  const confirmed = req.body?.confirm === true;
+  const [build] = await db.insert(agentBuildsTable).values({ userId: user.id, prompt, name, status: confirmed ? "planning" : "awaiting_confirm", envVars, builtinDb, apiUrl } as any).returning();
+  if (confirmed) {
+    runAgentBuild(build.id).catch((err) => logger.error({ err, buildId: build.id }, "Agent Bera build crashed"));
+  } else {
+    planAgentBuild(build.id).catch((err) => logger.error({ err, buildId: build.id }, "Agent Bera plan-only run crashed"));
+  }
   res.status(202).json(serialize(build, null, req));
+});
+
+// Confirm a planned build: the user has read the stored plan and
+// approves the full run — generate, test, publish to GitHub, deploy,
+// live-check — executing the confirmed plan exactly as stored.
+router.post("/agent-bera/builds/:id/confirm", requireAny("write"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  if (build.status !== "awaiting_confirm") { res.status(400).json({ error: `Only a build waiting for confirmation can be confirmed (this one is "${build.status}").` }); return; }
+  const entitlement = await activeUser(user.id);
+  if (!entitlement) { res.status(402).json({ error: "An active monthly subscription is required before Agent Bera can build for you." }); return; }
+  const token = decryptGithubToken(entitlement.user.githubAccessTokenEncrypted);
+  if (!token) { res.status(409).json({ error: "Connect GitHub first — Agent Bera publishes the site it builds to your GitHub account.", code: "GITHUB_NOT_CONNECTED" }); return; }
+  const [updated] = await db.update(agentBuildsTable).set({ status: "planning", updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).returning();
+  runAgentBuild(id, { reusePlan: true }).catch((err) => logger.error({ err, buildId: id }, "Agent Bera build crashed"));
+  res.status(202).json(serialize(updated, null, req));
+});
+
+// Cancel a build. Awaiting confirmation: finalised at once — nothing was
+// ever built, published or deployed. In flight: the pipeline is flagged
+// and stops at its next stage boundary (before the next side effect),
+// finalising itself as "cancelled"; the row reports "cancelling" until
+// then. A live or already-finished build cannot be cancelled.
+router.post("/agent-bera/builds/:id/cancel", requireAny("write"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  if (build.status === "awaiting_confirm") {
+    const [updated] = await db.update(agentBuildsTable).set({ status: "cancelled", error: "Cancelled before confirmation — nothing was built, published or deployed.", updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).returning();
+    res.json(serialize(updated, null, req));
+    return;
+  }
+  if (!["planning", "generating", "testing", "publishing", "deploying", "verifying", "cancelling"].includes(build.status)) {
+    res.status(400).json({ error: `A build in state "${build.status}" cannot be cancelled.` });
+    return;
+  }
+  requestBuildCancel(id);
+  const [updated] = await db.update(agentBuildsTable).set({ status: "cancelling", updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).returning();
+  res.json(serialize(updated, null, req));
 });
 
 // Edit an existing live app in place. The edit is its own build row
@@ -218,21 +377,21 @@ router.post("/agent-bera/builds/:id/redeploy", requireAny("write"), async (req, 
   res.json(serialize(updated, dep ?? null, req));
 });
 
-// Retry a build that failed BEFORE anything was published (the
-// pre-publish gate stopped it — the plan guard, a syntax error the
-// repairs could not fix, a sandbox failure): the SAME build row goes
-// back through the pipeline, so repeated attempts stop piling up new
-// cards, and a repository is only ever created by the run that passes.
-// A build that already published has a repo — it is changed with Edit
-// and restarted with Redeploy, never retried. The previous attempt's
-// log is kept, with a separator line marking the new attempt;
-// runAgentBuild appends below it.
+// Retry a build that failed — or was cancelled — BEFORE anything was
+// published (the pre-publish gate stopped it, or the user cancelled it):
+// the SAME build row goes back through the pipeline, so repeated
+// attempts stop piling up new cards, and a repository is only ever
+// created by the run that passes. A build that already published has a
+// repo — it is changed with Edit and restarted with Redeploy, never
+// retried. A cancelled build that already has a plan reuses it. The
+// previous attempt's log is kept, with a separator line marking the new
+// attempt; runAgentBuild appends below it.
 router.post("/agent-bera/builds/:id/retry", requireAny("write"), async (req, res): Promise<void> => {
   const user = (req as any).user;
   const id = Number(req.params.id);
   const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
   if (!build) { res.status(404).json({ error: "Build not found." }); return; }
-  if (build.status !== "failed") { res.status(400).json({ error: "Only a failed build can be retried." }); return; }
+  if (build.status !== "failed" && build.status !== "cancelled") { res.status(400).json({ error: "Only a failed or cancelled build can be retried." }); return; }
   if (build.repoUrl) { res.status(400).json({ error: "This build already published a repository — use Edit to change it or Redeploy to restart it." }); return; }
   const entitlement = await activeUser(user.id);
   if (!entitlement) { res.status(402).json({ error: "An active monthly subscription is required before Agent Bera can retry this build." }); return; }
@@ -245,7 +404,7 @@ router.post("/agent-bera/builds/:id/retry", requireAny("write"), async (req, res
     buildLog,
     updatedAt: new Date()
   }).where(eq(agentBuildsTable.id, id)).returning();
-  runAgentBuild(id).catch((err) => logger.error({ err, buildId: id }, "Agent Bera build crashed"));
+  runAgentBuild(id, { reusePlan: Boolean(build.plan) }).catch((err) => logger.error({ err, buildId: id }, "Agent Bera build crashed"));
   res.status(202).json(serialize(updated, null, req));
 });
 

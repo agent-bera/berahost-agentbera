@@ -8,6 +8,7 @@ import { spawn } from "child_process";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
+import { freeLadderForSeat } from "./agentProviders";
 
 const textFrom = (data: any, depth = 0): string => {
   if (depth > 6 || data == null) return "";
@@ -92,6 +93,29 @@ const SEAT_PROVIDERS: Record<AgentSeat, ChatProvider[]> = {
   replan: [PROVIDERS.gemini, PROVIDERS.publicai, PROVIDERS.deepseek, PROVIDERS.keithai]
 };
 
+// The chain a seat actually runs. Order, first to last:
+//   1. Bera AI's free-model ladder (lib/agentProviders.ts): the same
+//      providers Bera AI uses — coding seats run OpenRouter Flint →
+//      Gemini Hydrogen → Groq 120B → OpenRouter Nemotron; summary runs
+//      Gemini Flash-Lite → Groq 20B → Groq Qwen. A provider whose key
+//      is missing is skipped without a fetch, so a host with no free
+//      keys behaves exactly as before.
+//   2. The Casper chains, last, exactly as before.
+// Evaluated per call so toggling an env key takes effect without a
+// restart of the module. Sensitive turns ({ sensitive: true }) skip
+// step 1 entirely and go STRAIGHT to the Casper chain — Bera AI's
+// rule, ported verbatim: free tiers may retain/train on prompts, so
+// anything carrying stored private data never touches them. No current
+// pipeline call passes sensitive=true (prompts carry env-var NAMES
+// only, never values); the flag exists for future callers that send
+// private data (user secrets, stored personal data).
+export function seatChain(seat: AgentSeat, opts?: { sensitive?: boolean }): ChatProvider[] {
+  const base = SEAT_PROVIDERS[seat] || SEAT_PROVIDERS.code;
+  if (opts?.sensitive) return base;
+  const ladder = freeLadderForSeat(seat);
+  return [...ladder, ...base];
+}
+
 // One pass over a provider chain: the first non-empty reply wins, and
 // the result reports WHICH chain position answered. The compact
 // re-plan's retry needs that position: the Casper endpoints replay
@@ -110,8 +134,8 @@ async function chatChain(prompt: string, timeoutMs: number, chain: ChatProvider[
   throw new Error(`The AI builder is unavailable right now (${errors.join("; ")}). Please try again in a moment.`);
 }
 
-export async function agentChat(prompt: string, timeoutMs = 120000, seat: AgentSeat = "code"): Promise<string> {
-  const { text } = await chatChain(prompt, timeoutMs, SEAT_PROVIDERS[seat] || SEAT_PROVIDERS.code);
+export async function agentChat(prompt: string, timeoutMs = 120000, seat: AgentSeat = "code", opts?: { sensitive?: boolean }): Promise<string> {
+  const { text } = await chatChain(prompt, timeoutMs, seatChain(seat, opts));
   return text;
 }
 
@@ -502,7 +526,7 @@ export async function planProjectCompact(promptText: string, required: string[],
     // produced the rejected first plan: a different brain leads
     // (Gemini), because the first planner's lead provider is exactly
     // the one whose reply just failed or fell short.
-    const chain = SEAT_PROVIDERS.replan;
+    const chain = seatChain("replan");
     const first = await chatChain(prompt, 90000, chain);
     plan = buildCompactPlan(first.text, promptText);
     if (plan.degraded && first.providerIndex + 1 < chain.length) {

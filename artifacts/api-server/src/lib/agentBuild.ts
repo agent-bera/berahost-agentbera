@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import fs from "fs/promises";
-import os from "os";
 import path from "path";
 import { db, agentBuildsTable, usersTable, webDeploymentsTable } from "@workspace/db";
 import { eq, desc, isNull, ne, and } from "drizzle-orm";
@@ -11,6 +10,9 @@ import { provisionBuiltinDb } from "./agentDb";
 import { exploreExternalApi, type ExploredApi } from "./agentExplore";
 import { generateSlug, startWebDeployment } from "./webProcess";
 import { logger } from "./logger";
+import { recordBuildActivity, ensureBuildWorkspace, buildWorkspaceRoot } from "./agentBuildActivity";
+import { publishBuildEvent } from "./agentBuildEvents";
+import type { GateEvidence } from "./agentActivityEvidence";
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -22,10 +24,106 @@ function publicUrlFor(slug: string) {
 
 async function setBuild(id: number, patch: Record<string, any>): Promise<void> {
   await db.update(agentBuildsTable).set({ ...patch, updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).catch(() => {});
+  // Every status transition is also a live-stream event, so SSE clients
+  // learn about it the moment it is persisted — no polling.
+  if (patch && typeof patch.status === "string") {
+    publishBuildEvent(id, { type: "status", data: { status: patch.status } });
+  }
 }
 
 function failureSummary(report: TestReport): string {
   return report.results.filter(r => !r.ok).map(r => `${r.name}: ${r.detail}`).join("\n") + "\n" + report.log;
+}
+
+// --- Cancellation ----------------------------------------------------------
+// POST /agent-bera/builds/:id/cancel marks a build here (and persists
+// status "cancelling"); the pipeline checks the flag at every stage
+// boundary and stops before the next side effect — nothing is published
+// or deployed after a cancel. A build cancelled while awaiting
+// confirmation never starts at all (the route finalises it directly).
+const cancelledBuilds = new Set<number>();
+
+export function requestBuildCancel(buildId: number): void {
+  cancelledBuilds.add(buildId);
+}
+
+export function clearBuildCancel(buildId: number): void {
+  cancelledBuilds.delete(buildId);
+}
+
+class BuildCancelledError extends Error {
+  constructor() { super("Cancelled by you before this step ran — nothing after the cancel point was published or deployed."); this.name = "BuildCancelledError"; }
+}
+
+function throwIfCancelled(buildId: number): void {
+  if (cancelledBuilds.has(buildId)) throw new BuildCancelledError();
+}
+
+// --- Activity evidence -----------------------------------------------------
+// One GateEvidence collector per test-gate run: every shell command the
+// gate runs (node --check, npm install, smoke-load) is streamed live as
+// a command.finished event the moment it exits, and the whole set is
+// persisted on the build's activity row when the gate returns.
+function gateEvidence(buildId: number): GateEvidence {
+  return {
+    commands: [],
+    onCommand: (cmd) => {
+      publishBuildEvent(buildId, {
+        type: "command.finished",
+        data: { command: cmd.command, exitCode: cmd.exitCode, durationMs: cmd.durationMs, timedOut: cmd.timedOut ?? false },
+      });
+    },
+  };
+}
+
+async function recordGate(
+  buildId: number,
+  userId: number,
+  label: string,
+  report: TestReport,
+  evidence: GateEvidence,
+  durationMs: number,
+  envVars: Record<string, string>,
+): Promise<void> {
+  const passed = report.results.filter(r => r.ok).length;
+  await recordBuildActivity(buildId, userId, {
+    kind: "test",
+    label,
+    detail: `${passed}/${report.results.length} checks passed` +
+      (report.ok ? "" : ` — failing: ${report.results.filter(r => !r.ok).map(r => r.name).join(", ")}`),
+    commands: evidence.commands,
+    durationMs,
+    ok: report.ok,
+  }, envVars);
+}
+
+// --- Planning (shared by the full run and the confirm-first plan run) ------
+// Plan + integrity guard: when the planner's JSON is too long for one AI
+// reply it truncates, parsing fails, and planProject falls back to a
+// one-resource keyword guess; on a multi-resource request the build then
+// generates the WRONG app (seen live, builds 10/11). The guard compares
+// the plan against the resources the prompt itself demands, re-plans once
+// in a compact format, and throws if the plan still falls short.
+async function runPlanning(
+  prompt: string,
+  envKeys: string[],
+  planContext: { history?: string; externalApi?: { url: string; excerpt: string } },
+  note: (line: string) => Promise<void>,
+): Promise<AgentProjectPlan> {
+  let plan: AgentProjectPlan = await planProject(prompt, envKeys, planContext);
+  let coverage = assessPlanCoverage(plan, prompt);
+  if (coverage.incomplete) {
+    const coveredText = coverage.covered.length ? coverage.covered.join(", ") : (plan.resources.map(r => r.name).join(", ") || "nothing");
+    await note(`Plan check: the first plan only covered ${coveredText}; the request also requires ${coverage.missing.join(", ")}. Re-planning with a compact plan format…`);
+    plan = await planProjectCompact(prompt, coverage.demanded, envKeys, planContext);
+    coverage = assessPlanCoverage(plan, prompt);
+    if (coverage.incomplete) {
+      const stillCovered = coverage.covered.length ? coverage.covered.join(", ") : (plan.resources.map(r => r.name).join(", ") || "part of the request");
+      await note(`Plan check: the compact plan still does not cover ${coverage.missing.join(", ")} — stopping at planning`);
+      throw new Error(`The planner could only cover ${stillCovered}, but this app also needs ${coverage.missing.join(", ")}, so the build was stopped at planning instead of generating the wrong app. Try splitting the request or rephrasing it.`);
+    }
+  }
+  return plan;
 }
 
 // Fix S: apply ensurePlannedRoutes to a file set and log what the
@@ -76,6 +174,7 @@ function liveFailureText(live: LiveCheckReport): string {
 
 type VerifyCtx = {
   buildId: number;
+  userId: number;
   prompt: string;
   plan: AgentProjectPlan;
   envVars: Record<string, string>;
@@ -102,9 +201,14 @@ async function verifyWithRepair(ctx: VerifyCtx, slug: string): Promise<LiveCheck
   try {
     const repaired = await repairBackendServer(ctx.prompt, ctx.plan, ctx.files["server.js"], "The app is DEPLOYED and live, but its live verification failed:\n" + liveFailureText(live), Object.keys(ctx.envVars));
     const candidate = { ...ctx.files, "server.js": repaired };
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-bera-live-"));
+    const wsRoot = await ensureBuildWorkspace(ctx.userId, ctx.buildId);
+    tmpDir = path.join(wsRoot, "live-repair");
+    await fs.mkdir(tmpDir, { recursive: true });
     await writeProjectFiles(tmpDir, candidate);
-    const gate = await testProject(tmpDir, candidate, ctx.plan.endpoints, ctx.envVars, ctx.plan);
+    const repairEvidence = gateEvidence(ctx.buildId);
+    const repairStarted = Date.now();
+    const gate = await testProject(tmpDir, candidate, ctx.plan.endpoints, ctx.envVars, ctx.plan, { evidence: repairEvidence });
+    await recordGate(ctx.buildId, ctx.userId, "Endpoint tests (post-deploy repair)", gate, repairEvidence, Date.now() - repairStarted, ctx.envVars);
     if (!gate.ok) {
       await ctx.note("Post-deploy repair did not pass the endpoint tests, so the live app was left unchanged");
       return live;
@@ -134,9 +238,13 @@ async function verifyWithRepair(ctx: VerifyCtx, slug: string): Promise<LiveCheck
 // then publish to a NEW repo in the user's own GitHub account -> deploy
 // as a web deployment the user owns -> verify the live URL (HTTP + API +
 // real browser), repairing once after deploy if verification fails.
-export async function runAgentBuild(buildId: number): Promise<void> {
+// With opts.reusePlan the confirmed plan stored on the build row is
+// executed as-is (the confirm-first flow: planAgentBuild planned it and
+// the user approved it); otherwise the pipeline plans from the prompt.
+export async function runAgentBuild(buildId: number, opts?: { reusePlan?: boolean }): Promise<void> {
   const [build] = await db.select().from(agentBuildsTable).where(eq(agentBuildsTable.id, buildId));
   if (!build) return;
+  const reusePlan = opts?.reusePlan === true && !!build.plan;
   // Seed the log from the row: a fresh build has none, but a RETRY
   // (routes/agentBera.ts) deliberately keeps the previous attempt's log
   // — separator line included — and this run appends below it instead
@@ -189,32 +297,28 @@ export async function runAgentBuild(buildId: number): Promise<void> {
     }
     const envKeys = Object.keys(envVars);
 
-    // 1. Plan — with an integrity guard. When the planner's JSON is too
-    // long for one AI reply it truncates, parsing fails, and planProject
-    // falls back to a one-resource keyword guess; on a multi-resource
-    // request the build then generates the WRONG app (seen live, builds
-    // 10/11: a 4-resource prompt planned as products-only, twice). The
-    // guard compares the plan against the resources the prompt itself
-    // demands, re-plans once in a compact format that fits one reply,
-    // and stops the build at planning if the plan still falls short.
+    // 1. Plan — or reuse the plan the user already confirmed (the
+    // confirm-first flow). A reused plan is executed exactly as
+    // approved; it is never re-planned.
     await setBuild(buildId, { status: "planning" });
-    const planContext = { history, externalApi: explored ? { url: explored.url, excerpt: explored.excerpt } : undefined };
-    let plan: AgentProjectPlan = await planProject(build.prompt, envKeys, planContext);
-    let coverage = assessPlanCoverage(plan, build.prompt);
-    if (coverage.incomplete) {
-      const coveredText = coverage.covered.length ? coverage.covered.join(", ") : (plan.resources.map(r => r.name).join(", ") || "nothing");
-      await note(`Plan check: the first plan only covered ${coveredText}; the request also requires ${coverage.missing.join(", ")}. Re-planning with a compact plan format…`);
-      plan = await planProjectCompact(build.prompt, coverage.demanded, envKeys, planContext);
+    throwIfCancelled(buildId);
+    let plan: AgentProjectPlan;
+    if (reusePlan) {
+      plan = build.plan as AgentProjectPlan;
+      await setBuild(buildId, { name: plan.appName || build.name });
+      await note(`Plan confirmed: ${plan.appName} — ${plan.resources.length} resource(s), ${plan.endpoints.length} API endpoints (${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")})`);
+    } else {
+      const planContext = { history, externalApi: explored ? { url: explored.url, excerpt: explored.excerpt } : undefined };
+      plan = await runPlanning(build.prompt, envKeys, planContext, note);
       await setBuild(buildId, { plan, name: plan.appName || build.name });
-      coverage = assessPlanCoverage(plan, build.prompt);
-      if (coverage.incomplete) {
-        const stillCovered = coverage.covered.length ? coverage.covered.join(", ") : (plan.resources.map(r => r.name).join(", ") || "part of the request");
-        await note(`Plan check: the compact plan still does not cover ${coverage.missing.join(", ")} — stopping at planning`);
-        throw new Error(`The planner could only cover ${stillCovered}, but this app also needs ${coverage.missing.join(", ")}, so the build was stopped at planning instead of generating the wrong app. Try splitting the request or rephrasing it.`);
-      }
+      await note(`Plan: ${plan.appName} — ${plan.resources.length} resource(s), ${plan.endpoints.length} API endpoints (${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")})`);
     }
-    await setBuild(buildId, { plan, name: plan.appName || build.name });
-    await note(`Plan: ${plan.appName} — ${plan.resources.length} resource(s), ${plan.endpoints.length} API endpoints (${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")})`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "plan",
+      label: `Plan: ${plan.appName}`,
+      detail: `${plan.resources.length} resource(s) (${plan.resources.map(r => r.name).join(", ")}), ${plan.endpoints.length} API endpoint(s): ${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")}${plan.summary ? ` — ${plan.summary}` : ""}`,
+      ok: true,
+    }, envVars);
     if (envKeys.length) await note(`Environment variables provided: ${envKeys.join(", ")}`);
 
     // 2. Generate the full-stack project
@@ -233,17 +337,33 @@ export async function runAgentBuild(buildId: number): Promise<void> {
     // survived three AI repair rounds; they do not survive this).
     files["server.js"] = await applyPlannedRoutes(files, plan, note);
     await note(`Generated ${Object.keys(files).length} files: ${Object.keys(files).join(", ")}`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "generate",
+      label: `Generated ${Object.keys(files).length} files`,
+      detail: Object.keys(files).join(", "),
+      files: Object.keys(files),
+      ok: true,
+    }, envVars);
+    throwIfCancelled(buildId);
 
     // 3. Test in a sandbox — nothing publishes unless this passes
     await setBuild(buildId, { status: "testing" });
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-bera-"));
+    // Per-build jailed workspace (not the shared /tmp): generated files,
+    // npm install and the booted test server all live here, and the
+    // directory is removed when the run ends.
+    const wsRoot = await ensureBuildWorkspace(build.userId, buildId);
+    tmpDir = path.join(wsRoot, "work");
+    await fs.mkdir(tmpDir, { recursive: true });
     await writeProjectFiles(tmpDir, files);
     // Fresh-build gates run the Auth hygiene probe STRICT: a brand-new
     // server that echoes a password must not publish. (Edit gates in
     // runAgentEdit deliberately call testProject without the flag —
     // there the probe is a non-failing warning, so a pre-existing echo
     // in a published server cannot fail a page-only edit.)
-    let report = await testProject(tmpDir, files, plan.endpoints, envVars, plan, { strictAuthHygiene: true });
+    let gateEvidenceRun = gateEvidence(buildId);
+    let gateStarted = Date.now();
+    let report = await testProject(tmpDir, files, plan.endpoints, envVars, plan, { strictAuthHygiene: true, evidence: gateEvidenceRun });
+    await recordGate(buildId, build.userId, "Endpoint tests", report, gateEvidenceRun, Date.now() - gateStarted, envVars);
     await setBuild(buildId, { testResults: report });
     await note(`Endpoint tests: ${report.results.filter(r => r.ok).length}/${report.results.length} checks passed`);
     // Repair loop: always repair from the BEST version seen so far, and
@@ -297,10 +417,21 @@ export async function runAgentBuild(buildId: number): Promise<void> {
       // routes are complete before the gate re-runs.
       if (candidate) candidate["server.js"] = await applyPlannedRoutes(candidate, plan, note);
       await writeProjectFiles(tmpDir, { "server.js": candidate["server.js"], "public/index.html": candidate["public/index.html"] });
-      report = await testProject(tmpDir, candidate, plan.endpoints, envVars, plan, { strictAuthHygiene: true });
+      gateEvidenceRun = gateEvidence(buildId);
+      gateStarted = Date.now();
+      report = await testProject(tmpDir, candidate, plan.endpoints, envVars, plan, { strictAuthHygiene: true, evidence: gateEvidenceRun });
+      await recordGate(buildId, build.userId, `Endpoint tests after repair ${round}`, report, gateEvidenceRun, Date.now() - gateStarted, envVars);
       await note(`Endpoint tests after repair ${round}: ${score(report)}/${report.results.length} checks passed`);
       if (score(report) > score(bestReport)) { bestFiles = candidate; bestReport = report; }
       await setBuild(buildId, { testResults: bestReport });
+      await recordBuildActivity(buildId, build.userId, {
+        kind: "repair",
+        label: `Repair round ${round}`,
+        detail: `Repaired from the best version seen so far; ${score(report)}/${report.results.length} checks pass after this round.`,
+        files: ["server.js", "public/index.html"],
+        ok: report.ok,
+      }, envVars);
+      throwIfCancelled(buildId);
     }
     report = bestReport;
     Object.assign(files, bestFiles);
@@ -315,6 +446,9 @@ export async function runAgentBuild(buildId: number): Promise<void> {
     // GitHub's real status + message and retries 422s (name taken) with
     // -2 / -3 suffixed names; the error rethrown here always carries
     // GitHub's detail, never a bare "Repository creation failed."
+    // The cancel check sits BEFORE any publish side effect: a build
+    // cancelled during testing never creates a repo.
+    throwIfCancelled(buildId);
     await setBuild(buildId, { status: "publishing" });
     let repo: Awaited<ReturnType<typeof createGithubRepositoryWithRetry>>;
     try {
@@ -338,6 +472,14 @@ export async function runAgentBuild(buildId: number): Promise<void> {
     }
     await setBuild(buildId, { repoUrl: `https://github.com/${repo.fullName}`, repoFullName: repo.fullName });
     await note(`Published to github.com/${repo.fullName}`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "publish",
+      label: `Published to github.com/${repo.fullName}`,
+      detail: `${Object.keys(files).length} file(s) pushed to the new repository.`,
+      files: Object.keys(files),
+      ok: true,
+    }, envVars);
+    throwIfCancelled(buildId);
 
     // 5. Create the web deployment (same shape as POST /web-deployments;
     // the platform installs dependencies and runs the start command)
@@ -360,25 +502,102 @@ export async function runAgentBuild(buildId: number): Promise<void> {
       autoDeploy: false
     }).returning();
     await setBuild(buildId, { webDeploymentId: row.id });
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "deploy",
+      label: `Deployment #${row.id} created`,
+      detail: `BeraHost deployment for github.com/${repo.fullName} (start: node server.js).`,
+      ok: true,
+    }, envVars);
     startWebDeployment(row.id).catch((err) => logger.error({ err, webDeploymentId: row.id }, "Agent Bera web deployment start failed"));
 
     // 6. Wait for it to come up, then verify the live deployment
     const liveSlug = await waitForDeployment(row.id);
     if (liveSlug) {
       await setBuild(buildId, { status: "verifying" });
-      const live = await verifyWithRepair({ buildId, prompt: build.prompt, plan, envVars, token, repoFullName: repo.fullName, deploymentId: row.id, files, note }, liveSlug);
+      const live = await verifyWithRepair({ buildId, userId: build.userId, prompt: build.prompt, plan, envVars, token, repoFullName: repo.fullName, deploymentId: row.id, files, note }, liveSlug);
       await setBuild(buildId, { liveCheck: live });
       await note(live.ok ? `Live check passed at ${publicUrlFor(liveSlug)}` : `Live check reported problems at ${publicUrlFor(liveSlug)} — see the build card`);
+      await recordBuildActivity(buildId, build.userId, {
+        kind: "verify",
+        label: live.ok ? `Live check passed at ${publicUrlFor(liveSlug)}` : `Live check reported problems at ${publicUrlFor(liveSlug)}`,
+        detail: live.checks.map(c => `${c.ok ? "✓" : "✗"} ${c.name}: ${c.detail}`).join("\n"),
+        ok: live.ok,
+      }, envVars);
       await setBuild(buildId, { status: "live" });
     }
     // If the deployment is still starting after the wait, the build stays
     // in "deploying" — the builds endpoint reports it as live as soon as
     // the deployment runs.
   } catch (e: any) {
-    await setBuild(buildId, { status: "failed", error: String(e?.message || e) });
-    logger.error({ err: e, buildId }, "Agent Bera build failed");
+    const cancelled = e instanceof BuildCancelledError;
+    await setBuild(buildId, { status: cancelled ? "cancelled" : "failed", error: String(e?.message || e) });
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "error",
+      label: cancelled ? "Build cancelled" : "Build failed",
+      detail: String(e?.message || e).slice(0, 2000),
+      ok: false,
+    });
+    if (!cancelled) logger.error({ err: e, buildId }, "Agent Bera build failed");
   } finally {
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    clearBuildCancel(buildId);
+    if (tmpDir) await fs.rm(buildWorkspaceRoot(build.userId, buildId), { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// Plan-only run for the confirm-first flow (POST /agent-bera/builds
+// without confirm: true): explore + plan + the coverage guard, then
+// STOP with the plan stored and status "awaiting_confirm". Nothing is
+// generated, tested, published or deployed — the user reads the plan
+// and confirms (POST /builds/:id/confirm) before any of that happens.
+// No database is provisioned here either: provisioning is a side
+// effect that belongs to the confirmed run.
+export async function planAgentBuild(buildId: number): Promise<void> {
+  const [build] = await db.select().from(agentBuildsTable).where(eq(agentBuildsTable.id, buildId));
+  if (!build || build.status !== "awaiting_confirm") return;
+  const lines: string[] = build.buildLog ? String(build.buildLog).split("\n") : [];
+  const note = async (line: string) => { lines.push(`[${new Date().toISOString()}] ${line}`); await setBuild(buildId, { buildLog: lines.join("\n") }); };
+  try {
+    const [user] = await db.select().from(usersTable).where(eq(usersTable.id, build.userId));
+    const token = decryptGithubToken(user?.githubAccessTokenEncrypted);
+    if (!user || !token) throw new Error("GitHub is not connected for this account. Connect GitHub, then start the build again.");
+    const envVars: Record<string, string> = envOf(build);
+    let history: string | undefined;
+    try {
+      const past = await db.select({ prompt: agentBuildsTable.prompt, plan: agentBuildsTable.plan, status: agentBuildsTable.status })
+        .from(agentBuildsTable)
+        .where(and(eq(agentBuildsTable.userId, build.userId), isNull(agentBuildsTable.parentId), ne(agentBuildsTable.id, buildId)))
+        .orderBy(desc(agentBuildsTable.id)).limit(8);
+      const lines = past.filter(b => b.plan).map(b => {
+        const pl = b.plan as AgentProjectPlan;
+        return `- "${pl.appName}" (${b.status}): ${pl.summary} Resources: ${pl.resources.map(r => r.name).join(", ") || pl.resource}.`;
+      });
+      if (lines.length) history = lines.join("\n");
+    } catch { /* memory is an aid, never a blocker */ }
+    let explored: ExploredApi | undefined;
+    if ((build as any).apiUrl) {
+      explored = await exploreExternalApi(String((build as any).apiUrl));
+      await note(`Explored the external API at ${explored.url} — HTTP ${explored.status}, ${explored.contentType || "unknown type"}, learned from ${explored.probed.length} URL(s)`);
+    }
+    const envKeys = Object.keys(envVars);
+    const planContext = { history, externalApi: explored ? { url: explored.url, excerpt: explored.excerpt } : undefined };
+    const plan = await runPlanning(build.prompt, envKeys, planContext, note);
+    await setBuild(buildId, { plan, name: plan.appName || build.name });
+    await note(`Plan: ${plan.appName} — ${plan.resources.length} resource(s), ${plan.endpoints.length} API endpoints (${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")})`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "plan",
+      label: `Plan: ${plan.appName}`,
+      detail: `${plan.resources.length} resource(s) (${plan.resources.map(r => r.name).join(", ")}), ${plan.endpoints.length} API endpoint(s): ${plan.endpoints.map(e => `${e.method} ${e.path}`).join(", ")}${plan.summary ? ` — ${plan.summary}` : ""} — waiting for your confirmation before anything is built or published.`,
+      ok: true,
+    }, envVars);
+  } catch (e: any) {
+    await setBuild(buildId, { status: "failed", error: String(e?.message || e) });
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "error",
+      label: "Planning failed",
+      detail: String(e?.message || e).slice(0, 2000),
+      ok: false,
+    });
+    logger.error({ err: e, buildId }, "Agent Bera plan-only run failed");
   }
 }
 
@@ -463,9 +682,14 @@ export async function runAgentEdit(buildId: number): Promise<void> {
 
     // Same gate as a fresh build — an edit that breaks the API never ships.
     await setBuild(buildId, { status: "testing" });
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agent-bera-edit-"));
+    const editWsRoot = await ensureBuildWorkspace(build.userId, buildId);
+    tmpDir = path.join(editWsRoot, "work");
+    await fs.mkdir(tmpDir, { recursive: true });
     await writeProjectFiles(tmpDir, files);
-    let report = await testProject(tmpDir, files, plan.endpoints, envVars, plan);
+    let editEvidence = gateEvidence(buildId);
+    let editGateStarted = Date.now();
+    let report = await testProject(tmpDir, files, plan.endpoints, envVars, plan, { evidence: editEvidence });
+    await recordGate(buildId, build.userId, "Endpoint tests (edit)", report, editEvidence, Date.now() - editGateStarted, envVars);
     let bestFiles = { ...files };
     let bestReport = report;
     const score = (r: TestReport) => r.results.filter(x => x.ok).length;
@@ -490,7 +714,10 @@ export async function runAgentEdit(buildId: number): Promise<void> {
       if (candidate) candidate["public/index.html"] = ensurePlatformWiring(candidate["public/index.html"], plan);
       if (candidate) candidate["server.js"] = await applyPlannedRoutes(candidate, plan, note);
       await writeProjectFiles(tmpDir, { "server.js": candidate["server.js"], "public/index.html": candidate["public/index.html"] });
-      report = await testProject(tmpDir, candidate, plan.endpoints, envVars, plan);
+      editEvidence = gateEvidence(buildId);
+      editGateStarted = Date.now();
+      report = await testProject(tmpDir, candidate, plan.endpoints, envVars, plan, { evidence: editEvidence });
+      await recordGate(buildId, build.userId, `Endpoint tests after repair ${round} (edit)`, report, editEvidence, Date.now() - editGateStarted, envVars);
       if (score(report) > score(bestReport)) { bestFiles = candidate; bestReport = report; }
       await setBuild(buildId, { testResults: bestReport });
     }
@@ -522,7 +749,10 @@ export async function runAgentEdit(buildId: number): Promise<void> {
         // often why the app needs an edit), so it is completed too.
         fallbackFiles["server.js"] = await applyPlannedRoutes(fallbackFiles, plan, note);
         await writeProjectFiles(tmpDir, { "server.js": fallbackFiles["server.js"], "public/index.html": fallbackFiles["public/index.html"] });
-        const fallbackReport = await testProject(tmpDir, fallbackFiles, plan.endpoints, envVars, plan);
+        const fallbackEvidence = gateEvidence(buildId);
+        const fallbackStarted = Date.now();
+        const fallbackReport = await testProject(tmpDir, fallbackFiles, plan.endpoints, envVars, plan, { evidence: fallbackEvidence });
+        await recordGate(buildId, build.userId, "Endpoint tests (edit, original server kept)", fallbackReport, fallbackEvidence, Date.now() - fallbackStarted, envVars);
         if (fallbackReport.ok) {
           await note("The edited backend failed its checks, so the original server was kept and only the page changed.");
           Object.assign(files, fallbackFiles);
@@ -545,20 +775,39 @@ export async function runAgentEdit(buildId: number): Promise<void> {
     await upsertRepositoryFile(token, parent.repoFullName, "public/index.html", files["public/index.html"], `Edit: ${build.prompt.slice(0, 80)} (Agent Bera)`);
     await upsertRepositoryFile(token, parent.repoFullName, "lib/store.js", files["lib/store.js"], "Update the Agent Bera data store");
     await note(`Updated github.com/${parent.repoFullName}`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "publish",
+      label: `Updated github.com/${parent.repoFullName}`,
+      detail: `Edited files pushed: ${changed.join(", ")}.`,
+      files: changed,
+      ok: true,
+    }, envVars);
 
     await setBuild(buildId, { status: "deploying" });
     await restartDeployment(parent.webDeploymentId);
     const liveSlug = await waitForDeployment(parent.webDeploymentId);
     if (liveSlug) {
       await setBuild(buildId, { status: "verifying" });
-      const live = await verifyWithRepair({ buildId, prompt: build.prompt, plan, envVars, token, repoFullName: parent.repoFullName, deploymentId: parent.webDeploymentId, files, note }, liveSlug);
+      const live = await verifyWithRepair({ buildId, userId: build.userId, prompt: build.prompt, plan, envVars, token, repoFullName: parent.repoFullName, deploymentId: parent.webDeploymentId, files, note }, liveSlug);
       await setBuild(buildId, { liveCheck: live });
+      await recordBuildActivity(buildId, build.userId, {
+        kind: "verify",
+        label: live.ok ? `Live check passed at ${publicUrlFor(liveSlug)}` : `Live check reported problems at ${publicUrlFor(liveSlug)}`,
+        detail: live.checks.map(c => `${c.ok ? "✓" : "✗"} ${c.name}: ${c.detail}`).join("\n"),
+        ok: live.ok,
+      }, envVars);
       await setBuild(buildId, { status: "live" });
     }
   } catch (e: any) {
     await setBuild(buildId, { status: "failed", error: String(e?.message || e) });
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "error",
+      label: "Edit failed",
+      detail: String(e?.message || e).slice(0, 2000),
+      ok: false,
+    });
     logger.error({ err: e, buildId }, "Agent Bera edit failed");
   } finally {
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) await fs.rm(buildWorkspaceRoot(build.userId, buildId), { recursive: true, force: true }).catch(() => {});
   }
 }
