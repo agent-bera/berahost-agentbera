@@ -1,10 +1,11 @@
 import { Router } from "express";
 import multer from "multer";
 import crypto from "crypto";
-import { db, usersTable, auditLogsTable, otpCodesTable } from "@workspace/db";
+import { db, usersTable, apiKeysTable, auditLogsTable, otpCodesTable } from "@workspace/db";
 import { eq, sql, and, gt } from "drizzle-orm";
-import { hashPassword, comparePassword, generateReferralCode, serializeUser } from "../lib/auth";
-import { requireAuth } from "../middlewares/requireAuth";
+import { hashPassword, comparePassword, generateApiKey, generateReferralCode, serializeUser } from "../lib/auth";
+import { hashKey } from "./apikeys";
+import { requireAuth, requireAny } from "../middlewares/requireAuth";
 import { requireAdmin } from "../middlewares/requireAdmin";
 import { qualifyReferrals } from "./referrals";
 import { sendWhatsAppMessage, getWASenderStatus } from "../lib/waSender";
@@ -144,6 +145,7 @@ router.post("/auth/otp/reset-password", async (req, res): Promise<void> => {
 router.post("/auth/register", async (req, res): Promise<void> => {
   const { email, password, phone } = req.body;
   const referralCode = typeof req.body?.referralCode === "string" ? req.body.referralCode.trim().toUpperCase() : "";
+  const displayName = typeof req.body?.displayName === "string" ? req.body.displayName.trim() : "";
 
   if (!email || !password) {
     res.status(400).json({ error: "Email and password are required" });
@@ -152,6 +154,11 @@ router.post("/auth/register", async (req, res): Promise<void> => {
 
   if (password.length < 6) {
     res.status(400).json({ error: "Password must be at least 6 characters" });
+    return;
+  }
+
+  if (displayName.length > 100) {
+    res.status(400).json({ error: "Display name must be under 100 characters" });
     return;
   }
 
@@ -183,6 +190,7 @@ router.post("/auth/register", async (req, res): Promise<void> => {
       .values({
         email,
         passwordHash,
+        displayName: displayName || null,
         phone: phone ?? null,
         coins: 0,
         referralCode: myReferralCode,
@@ -226,6 +234,62 @@ router.post("/auth/login", async (req, res): Promise<void> => {
   req.session.userId = user.id;
 
   res.json({ user: serializeUser(user), message: "Login successful" });
+});
+
+// POST /auth/login-key — password login for native apps.
+//
+// The web login above sets a session cookie, which a native app cannot rely
+// on. This endpoint reuses the exact same credential check (same 400/401
+// messages, same banned check) and then mints a customer API key — name
+// "BeraHost app", scopes read + write — returning the raw key once, exactly
+// like POST /api-keys. Only the SHA-256 hash is stored. Each login mints a
+// fresh key; older "BeraHost app" keys stay valid until revoked on the
+// dashboard (Settings / API keys). No session cookie is set.
+router.post("/auth/login-key", async (req, res): Promise<void> => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    res.status(400).json({ error: "Email and password are required" });
+    return;
+  }
+
+  const [user] = await db.select().from(usersTable).where(eq(usersTable.email, email));
+
+  if (!user || !(await comparePassword(password, user.passwordHash))) {
+    res.status(401).json({ error: "Invalid email or password" });
+    return;
+  }
+
+  if (user.isBanned || user.deletedAt) {
+    res.status(401).json({ error: "Account banned. Contact support." });
+    return;
+  }
+
+  if (user.isVerified) await qualifyReferrals(user.id);
+
+  const rawKey = generateApiKey();
+  const [key] = await db
+    .insert(apiKeysTable)
+    .values({
+      userId: user.id,
+      keyHash: hashKey(rawKey),
+      name: "BeraHost app",
+      scopes: ["read", "write"],
+      expiresAt: null,
+    })
+    .returning();
+
+  res.json({
+    user: serializeUser(user),
+    apiKey: {
+      id: key.id,
+      key: rawKey,
+      name: key.name,
+      scopes: ["read", "write"],
+      createdAt: key.createdAt.toISOString(),
+    },
+    message: "Login successful",
+  });
 });
 
 router.get("/auth/github", (req, res): void => {
@@ -325,12 +389,15 @@ router.get("/auth/google/callback", async (req, res): Promise<void> => {
   }
 });
 
-router.get("/auth/me", requireAuth, async (req, res): Promise<void> => {
+// Accepts a web session or an API key with read scope, so native apps can
+// show who is signed in. (Was session-only.)
+router.get("/auth/me", requireAny("read"), async (req, res): Promise<void> => {
   const user = (req as any).user;
   res.json(serializeUser(user));
 });
 
-router.put("/auth/profile", requireAuth, async (req, res): Promise<void> => {
+// Accepts a web session or an API key with write scope. (Was session-only.)
+router.put("/auth/profile", requireAny("write"), async (req, res): Promise<void> => {
   const userId = (req as any).user.id as number;
   const { displayName, avatarUrl, phone } = req.body;
 
@@ -363,7 +430,8 @@ router.put("/auth/profile", requireAuth, async (req, res): Promise<void> => {
   res.json({ user: serializeUser(updated), message: "Profile updated" });
 });
 
-router.post("/auth/change-password", requireAuth, async (req, res): Promise<void> => {
+// Accepts a web session or an API key with write scope. (Was session-only.)
+router.post("/auth/change-password", requireAny("write"), async (req, res): Promise<void> => {
   const userId = (req as any).user.id as number;
   const { currentPassword, newPassword } = req.body;
 
