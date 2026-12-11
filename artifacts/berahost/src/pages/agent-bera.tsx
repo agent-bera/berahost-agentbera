@@ -84,7 +84,7 @@ function ElapsedTimer({ build, active }: { build: AgentBuild; active: boolean })
   return (
     <span className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
       <Clock className="h-3.5 w-3.5" />
-      {active ? `${formatElapsed(end - start)} elapsed` : `took ${formatElapsed(end - start)}`}
+      {active ? `Working · ${formatElapsed(end - start)} so far` : `Worked for ${formatElapsed(end - start)}`}
     </span>
   );
 }
@@ -189,6 +189,123 @@ function CheckList({ results }: { results: CheckResult[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+function formatShortDate(iso: string) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// The build log is the only activity record the server keeps: timestamped
+// prose lines, one per real step ("Generated 12 files: …", "Endpoint
+// tests: 9/9 checks passed", "Published to github.com/…"). It records no
+// shell commands, so this timeline never claims a command count — every
+// row below is a line from the build's own log, with its timestamp, and
+// the summary counts only what the log (or the API fields) actually say.
+type LogLine = { time: string | null; text: string };
+function parseBuildLog(log: string | null | undefined): LogLine[] {
+  if (!log) return [];
+  return log.split("\n").map((raw) => {
+    const m = raw.match(/^\[([^\]]+)\]\s*(.*)$/);
+    if (!m) return { time: null, text: raw.trim() };
+    const t = new Date(m[1]);
+    return { time: Number.isNaN(t.getTime()) ? m[1] : t.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" }), text: m[2].trim() };
+  }).filter((l) => l.text.length > 0);
+}
+
+function classifyLogLine(text: string): string {
+  if (/^Plan:/.test(text)) return "Plan";
+  if (/^Generated \d+ files:/.test(text)) return "Build";
+  if (/^Endpoint tests/.test(text)) return "Verify";
+  if (/^Repair round/.test(text)) return "Fix";
+  if (/^Published to|^Updated github\.com/.test(text)) return "Publish";
+  if (/^Live check/.test(text)) return "Verify";
+  if (/^Explored the external API/.test(text)) return "Plan";
+  if (/^Environment variables provided/.test(text)) return "Plan";
+  if (/^Edit requested/.test(text)) return "Plan";
+  if (/^Post-deploy repair/.test(text)) return "Verify";
+  return "Log";
+}
+
+// Activity timeline: the build's own log lines as rows, plus a summary
+// built only from counts the log and the API actually carry (files
+// generated, endpoints tested, URLs explored, publish target). No command
+// count is ever shown — the log records no shell commands.
+function ActivityTimeline({ build }: { build: AgentBuild }) {
+  const lines = parseBuildLog(build.buildLog);
+  if (lines.length === 0) return null;
+  const summary: string[] = [];
+  const gen = (build.buildLog || "").match(/Generated (\d+) files:/);
+  if (gen) summary.push(`Generated ${gen[1]} files`);
+  if (build.testResults) {
+    const passed = build.testResults.results.filter((r) => r.ok).length;
+    summary.push(`Tested ${build.testResults.results.length} endpoints · ${passed} passed`);
+  }
+  const explored = (build.buildLog || "").match(/learned from (\d+) URL/);
+  if (explored) summary.push(`Explored ${explored[1]} URLs`);
+  if (build.repoUrl) summary.push(`Published to ${build.repoUrl.replace(/^https?:\/\//, "")}`);
+  return (
+    <div className="space-y-1.5">
+      <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Activity</p>
+      {summary.length > 0 && <p className="text-xs text-muted-foreground">{summary.join(" · ")}</p>}
+      <ol className="space-y-1 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
+        {lines.map((l, i) => (
+          <li key={i} className="flex items-start gap-2 text-xs">
+            <span className="shrink-0 rounded border border-border bg-background px-1.5 py-px font-mono text-[10px] text-muted-foreground">{classifyLogLine(l.text)}</span>
+            {l.time && <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{l.time}</span>}
+            <span className="min-w-0 text-muted-foreground">{l.text}</span>
+          </li>
+        ))}
+      </ol>
+      <p className="text-[11px] text-muted-foreground">Each row is a line from this build's own log. The log records no shell commands, so no command count is shown.</p>
+    </div>
+  );
+}
+
+// Explicit stage timeline: every stage as its own row with its evidence
+// (endpoint-test score on Verify, repo on Publish, deployment state on
+// Deploy, live URL on Live), so Verification and Publish are visible
+// stages rather than details buried under the stepper.
+function StageTimeline({ build }: { build: AgentBuild }) {
+  const failed = build.status === "failed";
+  const live = build.status === "live";
+  const currentIdx = failed ? failedStageIdx(build) : STAGES.indexOf(build.status as any);
+  if (!failed && !live && currentIdx < 0) return null;
+  const evidence = (s: string): string | null => {
+    if (s === "testing" && build.testResults) {
+      const passed = build.testResults.results.filter((r) => r.ok).length;
+      return `${passed}/${build.testResults.results.length} endpoint tests passed`;
+    }
+    if (s === "publishing" && build.repoUrl) return build.repoUrl.replace(/^https?:\/\//, "");
+    if (s === "deploying" && build.deploymentStatus) return `Deployment ${build.deploymentStatus}`;
+    if (s === "verifying" && build.liveCheck) return build.liveCheck.ok ? "Live check passed" : "Live check found problems";
+    if (s === "live" && build.publicUrl) return build.publicUrl.replace(/^https?:\/\//, "");
+    return null;
+  };
+  return (
+    <ol className="space-y-1">
+      {STAGES.map((s, i) => {
+        const done = live ? true : i < currentIdx;
+        const isCurrent = !failed && !live && i === currentIdx;
+        const isFailed = failed && i === currentIdx;
+        const ev = evidence(s);
+        return (
+          <li key={s} className="flex items-start gap-2 text-xs">
+            {isFailed ? <AlertCircle className="mt-px h-3.5 w-3.5 shrink-0 text-destructive" />
+              : done ? <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-accent" />
+              : isCurrent ? <Loader2 className="mt-px h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+              : <span className="mt-px flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-border text-[9px] text-muted-foreground">{i + 1}</span>}
+            <span className={isFailed ? "font-medium text-destructive" : isCurrent ? "font-medium text-primary" : done ? "" : "text-muted-foreground"}>
+              {STAGE_LABELS[s]}
+              {isFailed ? " — failed here" : isCurrent ? " — in progress" : ""}
+              {ev ? <span className="text-muted-foreground"> — {ev}</span> : null}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
@@ -338,6 +455,315 @@ function BuildLifecycleActions({ build, onDone }: { build: AgentBuild; onDone: (
   return null;
 }
 
+type AgentTaskPlan = {
+  title: string;
+  goal: string;
+  mode: string;
+  riskLevel: string;
+  steps: Array<{ title: string; toolName?: string | null; expectedOutput?: string }>;
+  approvalRequirements?: string[];
+  validationCriteria?: string[];
+  executable?: boolean;
+  unavailableReason?: string | null;
+};
+type AgentTaskInfo = { id: number; state: string; mode?: string | null; title: string; result?: any; error?: string | null };
+
+// Phase 8 (additive): human-readable explanations for the agent
+// platform's typed error codes, so the task/memory/artifact panels
+// never show a raw code to the user. Unknown errors pass through
+// unchanged (they are already prose from the API).
+const AGENT_ERROR_EXPLANATIONS: Record<string, string> = {
+  ILLEGAL_TRANSITION: "That action is not allowed while the task is in its current state. Refresh the task and try again from its current step.",
+  MEMORY_SECRET_REJECTED: "That memory looks like it contains a secret (a token, password or API key), so it was not saved. Secrets are never stored in memory — remove the secret and try again.",
+  ARTIFACT_UNSUPPORTED: "That kind of file cannot be produced in this environment yet, so nothing was created. Text, Markdown, JSON and CSV files are supported.",
+  ARTIFACT_VALIDATION: "The file content was not valid for its kind (for example, JSON that does not parse), so nothing was saved.",
+  TASK_NOT_FOUND: "That task could not be found — it may belong to another account or may have been removed.",
+  RATE_LIMITED: "Too many agent requests in a short time. Wait a few seconds and try again.",
+  TOOL_ADMIN_ONLY: "Shell, file and git tools are admin-only on this platform, so that call was not run.",
+  SANDBOX_ESCAPE: "That path points outside the task's sandboxed workspace, so it was blocked.",
+  SANDBOX_PROTECTED: "That file is protected (environment files, keys and credentials cannot be read or changed), so it was blocked.",
+  SANDBOX_DENIED: "That command is on the safety deny list, so it was not run.",
+  GIT_FORCE_PUSH_REJECTED: "Force-push is never allowed from the agent, so that push was not run.",
+  LOCK_HELD: "Another task is already changing this project. Wait for it to finish, then try again.",
+  TOOL_TIMEOUT: "The tool took too long and was stopped. The task can be retried.",
+};
+function explainAgentError(err: any): string {
+  const raw = typeof err === "string" ? err : (err?.error || err?.message || "");
+  const code = (err && typeof err === "object" && typeof err.code === "string") ? err.code : null;
+  if (code && AGENT_ERROR_EXPLANATIONS[code]) return AGENT_ERROR_EXPLANATIONS[code];
+  if (typeof raw === "string") {
+    for (const [c, text] of Object.entries(AGENT_ERROR_EXPLANATIONS)) {
+      if (raw.includes(c)) return text;
+    }
+    if (raw) return raw;
+  }
+  return "Try again.";
+}
+
+type AgentArtifactInfo = { id: number; taskId: number; kind: string; name: string; sizeBytes: number; mime: string; createdAt?: string | null; downloadUrl: string };
+
+// Phase 7 (additive): the artifacts a task produced — name, kind,
+// size and a download link (the API ownership-checks every download).
+// Renders nothing when the task has no artifacts.
+function AgentArtifactsList({ taskId, refreshKey }: { taskId: number; refreshKey: string }) {
+  const [items, setItems] = useState<AgentArtifactInfo[]>([]);
+  useEffect(() => {
+    let live = true;
+    apiFetch(`/api/agent/tasks/${taskId}/artifacts`)
+      .then((rows: any) => { if (live && Array.isArray(rows)) setItems(rows); })
+      .catch(() => { if (live) setItems([]); });
+    return () => { live = false; };
+  }, [taskId, refreshKey]);
+  if (items.length === 0) return null;
+  return (
+    <div className="space-y-1 rounded-md border p-3">
+      <p className="text-sm font-medium">Artifacts</p>
+      <ul className="space-y-1 text-sm">
+        {items.map((a) => (
+          <li key={a.id} className="flex flex-wrap items-center gap-2">
+            <span className="font-medium">{a.name}</span>
+            <Badge variant="outline">{a.kind}</Badge>
+            <span className="text-muted-foreground">{a.sizeBytes} bytes</span>
+            <a className="text-primary underline" href={a.downloadUrl}>Download</a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// Phase 3 (additive): general task composer + plan viewer over the
+// /api/agent/* platform surface. The whole section hides itself when
+// the capabilities endpoint does not answer (the agent_platform_v1
+// flag is off — the namespace 404s), so the page is unchanged then.
+function AgentTaskPanel() {
+  const { toast } = useToast();
+  const [enabled, setEnabled] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [plan, setPlan] = useState<AgentTaskPlan | null>(null);
+  const [task, setTask] = useState<AgentTaskInfo | null>(null);
+  const [question, setQuestion] = useState<string | null>(null);
+  const [reply, setReply] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiFetch("/api/agent/capabilities")
+      .then((caps: any) => setEnabled(Boolean(caps?.features?.planner)))
+      .catch(() => setEnabled(false));
+  }, []);
+
+  if (!enabled) return null;
+
+  const doPlan = async () => {
+    if (prompt.trim().length < 3) return;
+    setBusy(true); setQuestion(null); setReply(null);
+    try {
+      const r = await apiFetch("/api/agent/plan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: prompt.trim() }) });
+      if (r.needsClarification) { setPlan(null); setQuestion(r.question); }
+      else { setPlan(r.plan); setTask(null); }
+    } catch (err: any) { toast({ title: "Planning failed", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  const doCreate = async () => {
+    if (prompt.trim().length < 3) return;
+    setBusy(true); setQuestion(null); setReply(null);
+    try {
+      const r = await apiFetch("/api/agent/tasks/from-prompt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: prompt.trim() }) });
+      setTask(r.task); setPlan(r.plan ?? null);
+      if (r.status === "needs_input") setQuestion(r.question);
+    } catch (err: any) { toast({ title: "Task could not be created", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  const doExecute = async () => {
+    if (!task) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/api/agent/tasks/${task.id}/execute`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      setTask(r.task); setPlan(r.plan ?? plan);
+      if (r.error) toast({ title: "Task did not execute", description: explainAgentError(r.error), variant: "destructive" });
+    } catch (err: any) { toast({ title: "Execution failed", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  const doChat = async () => {
+    if (prompt.trim().length < 3) return;
+    setBusy(true); setQuestion(null);
+    try {
+      const r = await apiFetch("/api/agent/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: prompt.trim() }) });
+      setReply(r.reply); setTask(r.task); setPlan(r.task?.plan ?? null);
+    } catch (err: any) { toast({ title: "Chat handoff failed", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Card>
+      <CardHeader><CardTitle className="text-base">Ask Agent Bera to do something</CardTitle></CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-sm text-muted-foreground">General tasks: ask a question, research a source, or hand work to the durable task system. Non-trivial work is planned first — inspect the plan, then execute. Chat answers and status text only ever describe work the task system actually recorded.</p>
+        <Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="e.g. What is a SACCO? — or: Research https://example.com and summarise it — or: Create a task that echoes 'hello'" rows={3} maxLength={4000} />
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" onClick={doPlan} disabled={busy}>Plan only</Button>
+          <Button type="button" variant="outline" onClick={doCreate} disabled={busy}>Create task</Button>
+          <Button type="button" onClick={doChat} disabled={busy}>{busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Ask / hand off</Button>
+          {task && task.state === "planning" && <Button type="button" onClick={doExecute} disabled={busy}>Execute task #{task.id}</Button>}
+        </div>
+        {question && <p className="rounded-md border border-primary/30 bg-primary/10 p-3 text-sm">{question}</p>}
+        {reply && <p className="whitespace-pre-wrap rounded-md border bg-muted/40 p-3 text-sm">{reply}</p>}
+        {task && (
+          <p className="text-sm">Task <span className="font-medium">#{task.id}</span> — <Badge variant="outline">{task.state}</Badge>{task.mode ? <span className="text-muted-foreground"> · mode: {task.mode}</span> : null}
+            {task.result?.summary ? <span className="block pt-1 text-muted-foreground">{task.result.summary}</span> : null}
+            {task.result?.answer ? <span className="block whitespace-pre-wrap pt-1">{task.result.answer}</span> : null}
+            {task.error ? <span className="block pt-1 text-destructive">{explainAgentError(task.error)}</span> : null}
+          </p>
+        )}
+        {task && <AgentArtifactsList taskId={task.id} refreshKey={task.state} />}
+        {plan && (
+          <div className="space-y-2 rounded-md border p-3">
+            <p className="text-sm font-medium">{plan.title} <Badge variant="outline">{plan.mode}</Badge> <Badge variant="outline">risk: {plan.riskLevel}</Badge></p>
+            <p className="text-sm text-muted-foreground">{plan.goal}</p>
+            {plan.executable === false && <p className="text-sm text-destructive">Not executable here: {plan.unavailableReason}</p>}
+            {plan.steps.length > 0 && (
+              <ol className="list-decimal space-y-1 pl-5 text-sm">
+                {plan.steps.map((s, i) => <li key={i}>{s.title}{s.toolName ? <span className="text-muted-foreground"> · tool: {s.toolName}</span> : null}{s.expectedOutput ? <span className="block text-muted-foreground">{s.expectedOutput}</span> : null}</li>)}
+              </ol>
+            )}
+            {plan.validationCriteria && plan.validationCriteria.length > 0 && (
+              <div className="text-sm"><span className="font-medium">Validation:</span><ul className="list-disc pl-5 text-muted-foreground">{plan.validationCriteria.map((c, i) => <li key={i}>{c}</li>)}</ul></div>
+            )}
+            {plan.approvalRequirements && plan.approvalRequirements.length > 0 && (
+              <div className="text-sm"><span className="font-medium">Approvals required:</span><ul className="list-disc pl-5 text-muted-foreground">{plan.approvalRequirements.map((c, i) => <li key={i}>{c}</li>)}</ul></div>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+type AgentMemoryEntry = { id: number; scope: "project" | "user"; projectRef?: string | null; kind?: string | null; content: string; source: string; createdAt?: string | null };
+const PROJECT_MEMORY_KINDS = ["architecture", "tech", "repo", "deployment", "decision", "issue", "env"];
+
+// Phase 4 (additive): memory viewer/editor over /api/agent/memory.
+// Lists the signed-in user's own project + user memory, and supports
+// add / edit / hard-delete. User memory is recorded from explicit
+// input only; the server secret-scans every write and rejects
+// credential-shaped content (the error is shown verbatim). The whole
+// section hides itself when the capabilities endpoint does not
+// report memory (the agent_platform_v1 flag is off).
+function AgentMemoryPanel() {
+  const { toast } = useToast();
+  const [enabled, setEnabled] = useState(false);
+  const [entries, setEntries] = useState<AgentMemoryEntry[]>([]);
+  const [scope, setScope] = useState<"project" | "user">("user");
+  const [projectRef, setProjectRef] = useState("");
+  const [kind, setKind] = useState("decision");
+  const [content, setContent] = useState("");
+  const [editing, setEditing] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+
+  const load = () => apiFetch("/api/agent/memory")
+    .then((r: any) => setEntries([...(r.project || []), ...(r.user || [])]))
+    .catch(() => { /* keep last snapshot */ });
+
+  useEffect(() => {
+    apiFetch("/api/agent/capabilities")
+      .then((caps: any) => { if (caps?.features?.memory) { setEnabled(true); load(); } })
+      .catch(() => setEnabled(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  if (!enabled) return null;
+
+  const keyOf = (e: AgentMemoryEntry) => `${e.scope}:${e.id}`;
+
+  const doAdd = async () => {
+    if (content.trim().length < 1) return;
+    if (scope === "project" && projectRef.trim().length < 1) { toast({ title: "Project reference needed", description: "Project memory needs the project it belongs to (a repo name, build id, or deployment).", variant: "destructive" }); return; }
+    setBusy(true);
+    try {
+      await apiFetch("/api/agent/memory", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(scope === "project" ? { scope, projectRef: projectRef.trim(), kind, content: content.trim() } : { scope, content: content.trim() }) });
+      setContent("");
+      load();
+    } catch (err: any) { toast({ title: "Memory not saved", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  const doSaveEdit = async (entry: AgentMemoryEntry) => {
+    const next = (editing[keyOf(entry)] ?? "").trim();
+    if (!next) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/agent/memory/${entry.id}?scope=${entry.scope}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: next }) });
+      setEditing((prev) => { const copy = { ...prev }; delete copy[keyOf(entry)]; return copy; });
+      load();
+    } catch (err: any) { toast({ title: "Edit not saved", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  const doDelete = async (entry: AgentMemoryEntry) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/agent/memory/${entry.id}?scope=${entry.scope}`, { method: "DELETE" });
+      load();
+    } catch (err: any) { toast({ title: "Delete failed", description: explainAgentError(err), variant: "destructive" }); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Card>
+      <CardHeader><CardTitle className="text-base">What Agent Bera remembers</CardTitle></CardHeader>
+      <CardContent className="space-y-3">
+        <p className="text-sm text-muted-foreground">Your memory, in your control: project facts and decisions are used when planning work on that project, and user memory holds preferences you state explicitly. Nothing is inferred, and anything that looks like a credential is refused — memory never stores secrets. Deleting an entry removes it for good.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant={scope === "user" ? "default" : "outline"} onClick={() => setScope("user")} disabled={busy}>About me</Button>
+          <Button type="button" variant={scope === "project" ? "default" : "outline"} onClick={() => setScope("project")} disabled={busy}>About a project</Button>
+          {scope === "project" && (
+            <>
+              <Input value={projectRef} onChange={(e) => setProjectRef(e.target.value)} placeholder="Project ref (repo, build id…)" className="w-56" maxLength={255} />
+              <select value={kind} onChange={(e) => setKind(e.target.value)} className="rounded-md border border-input bg-background px-2 py-1 text-sm">
+                {PROJECT_MEMORY_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
+              </select>
+            </>
+          )}
+        </div>
+        <Textarea value={content} onChange={(e) => setContent(e.target.value)} placeholder={scope === "project" ? "e.g. Decided: payments go through M-Pesa only, no card checkout." : "e.g. I prefer Kiswahili summaries."} rows={2} maxLength={4000} />
+        <Button type="button" onClick={doAdd} disabled={busy}>Remember this</Button>
+        {entries.length === 0 && <p className="text-sm text-muted-foreground">Nothing remembered yet.</p>}
+        <ul className="space-y-2">
+          {entries.map((entry) => (
+            <li key={keyOf(entry)} className="rounded-md border p-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline">{entry.scope === "project" ? `project · ${entry.projectRef}` : "about me"}</Badge>
+                {entry.kind && <Badge variant="outline">{entry.kind}</Badge>}
+                <span className="text-xs text-muted-foreground">source: {entry.source}</span>
+              </div>
+              {editing[keyOf(entry)] !== undefined ? (
+                <div className="mt-2 space-y-2">
+                  <Textarea value={editing[keyOf(entry)]} onChange={(e) => setEditing((prev) => ({ ...prev, [keyOf(entry)]: e.target.value }))} rows={2} maxLength={4000} />
+                  <div className="flex gap-2">
+                    <Button type="button" size="sm" onClick={() => doSaveEdit(entry)} disabled={busy}>Save</Button>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setEditing((prev) => { const copy = { ...prev }; delete copy[keyOf(entry)]; return copy; })}>Cancel</Button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="whitespace-pre-wrap pt-1">{entry.content}</p>
+                  <div className="flex gap-2 pt-2">
+                    <Button type="button" size="sm" variant="outline" onClick={() => setEditing((prev) => ({ ...prev, [keyOf(entry)]: entry.content }))} disabled={busy}>Edit</Button>
+                    <Button type="button" size="sm" variant="outline" onClick={() => doDelete(entry)} disabled={busy}>Delete</Button>
+                  </div>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function AgentBeraPage() {
   const { toast } = useToast();
   const [builds, setBuilds] = useState<AgentBuild[]>([]);
@@ -348,6 +774,7 @@ export default function AgentBeraPage() {
   const [busy, setBusy] = useState(false);
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null);
   const [githubLogin, setGithubLogin] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
 
   const load = () => apiFetch("/api/agent-bera/builds").then(setBuilds).catch(() => { /* keep last snapshot */ });
   const loadGithub = async () => {
@@ -384,6 +811,15 @@ export default function AgentBeraPage() {
     window.dispatchEvent(new CustomEvent("bera-build-activity", { detail }));
   }, [activeBuild?.id, activeBuild?.status]);
 
+  // The open task: the one the user clicked in the history list, else the
+  // build still in flight, else the newest build.
+  const selected = builds.find((b) => b.id === selectedId) ?? activeBuild ?? builds[0] ?? null;
+  const newTask = () => {
+    const el = document.getElementById("agent-bera-composer") as HTMLTextAreaElement | null;
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    el?.focus();
+  };
+
   const connectGithub = () => { window.location.href = `${BASE}api/auth/github?mode=connect&returnTo=/agent-bera`; };
 
   const submit = async (event: FormEvent) => {
@@ -412,6 +848,7 @@ export default function AgentBeraPage() {
       setUseBuiltinDb(false);
       toast({ title: "Agent Bera is on it", description: "Planning, coding the backend, testing the APIs, then publishing — watch the progress below." });
       await load();
+      setSelectedId(null);
     } catch (err: any) {
       toast({ title: "Build could not start", description: err?.error || "Try again.", variant: "destructive" });
     } finally { setBusy(false); }
@@ -441,6 +878,10 @@ export default function AgentBeraPage() {
         <p className="text-muted-foreground mt-1">Describe the app you want in plain language. Agent Bera plans it, writes the full-stack code (Node/Express backend + API-driven frontend), boots it in a sandbox and tests every API endpoint before anything is published, then deploys it here on BERAHOST and checks the live result.</p>
       </div>
 
+      <AgentTaskPanel />
+
+      <AgentMemoryPanel />
+
       {githubConnected === false && (
         <Card className="border-primary/30">
           <CardHeader><CardTitle className="flex items-center gap-2 text-base"><Github className="h-5 w-5" /> Connect GitHub first</CardTitle></CardHeader>
@@ -457,6 +898,7 @@ export default function AgentBeraPage() {
         <CardContent>
           <form onSubmit={submit} className="space-y-3">
             <Textarea
+              id="agent-bera-composer"
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="e.g. An inventory app for my shop — products API with prices in KES, add/list products from the page, low-stock view"
@@ -498,7 +940,31 @@ export default function AgentBeraPage() {
       </Card>
 
       <div className="space-y-3">
-        <h2 className="text-lg font-semibold">Your Agent Bera builds</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold">Tasks</h2>
+          <Button size="sm" variant="outline" onClick={newTask}>+ New task</Button>
+        </div>
+        <div className="grid items-start gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
+        <div className="space-y-2">
+          {builds.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No tasks yet — describe your first website above.</p>
+          ) : (
+            builds.map((b) => (
+              <button key={b.id} type="button" onClick={() => setSelectedId(b.id)} className={`w-full rounded-lg border p-3 text-left ${selected?.id === b.id ? "border-primary/50 bg-primary/5" : "border-border/60 bg-card hover:border-border"}`}>
+                <span className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{b.plan?.appName || b.name || "Website"}</span>
+                  <Badge variant="outline" className={statusTone(b.status)}>{b.status.toUpperCase()}</Badge>
+                </span>
+                <span className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span className="truncate">{b.createdAt ? formatShortDate(b.createdAt) : ""}</span>
+                  <ElapsedTimer build={b} active={b.status !== "live" && b.status !== "failed"} />
+                </span>
+                <span className="mt-1 block truncate text-xs text-muted-foreground">{b.prompt}</span>
+              </button>
+            ))
+          )}
+        </div>
+        <div className="min-w-0 space-y-3">
         {builds.length === 0 && (
           <Card className="border-dashed border-border/70 bg-transparent">
             <CardContent className="py-14 text-center">
@@ -508,7 +974,7 @@ export default function AgentBeraPage() {
             </CardContent>
           </Card>
         )}
-        {builds.map((b) => {
+        {builds.filter((b) => !selected || b.id === selected.id).map((b) => {
           const active = b.status !== "live" && b.status !== "failed";
           return (
             <Card key={b.id} className="overflow-hidden">
@@ -523,11 +989,15 @@ export default function AgentBeraPage() {
                     {b.deploymentStatus && b.status !== "live" && <Badge variant="outline" className="border-border text-muted-foreground">DEPLOYMENT: {b.deploymentStatus.toUpperCase()}</Badge>}
                     <span className="ml-auto"><ElapsedTimer build={b} active={active} /></span>
                   </div>
-                  <p className="text-sm text-muted-foreground">{b.prompt}</p>
+                  <div className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{b.prompt}</div>
                   {b.plan?.summary && <p className="text-xs text-muted-foreground">{b.plan.summary}</p>}
                 </div>
 
                 <StageStepper build={b} />
+
+                <StageTimeline build={b} />
+
+                <ActivityTimeline build={b} />
 
                 {b.error && (
                   <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{b.error}</p>
@@ -554,6 +1024,9 @@ export default function AgentBeraPage() {
 
                 <BuildConsole build={b} active={active} />
 
+                {(b.testResults || b.liveCheck) && (
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Verification — endpoint tests + live check</p>
+                )}
                 {b.testResults && (
                   <div className="space-y-1.5">
                     <p className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -587,6 +1060,9 @@ export default function AgentBeraPage() {
                 )}
 
                 {(b.publicUrl || b.repoUrl) && (
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Publish — GitHub + deploy + live URL</p>
+                )}
+                {(b.publicUrl || b.repoUrl) && (
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-sm">
                     {b.publicUrl && (
                       <a className="flex min-w-0 items-center gap-2 text-primary hover:underline" href={b.publicUrl} target="_blank" rel="noreferrer">
@@ -604,6 +1080,8 @@ export default function AgentBeraPage() {
             </Card>
           );
         })}
+      </div>
+      </div>
       </div>
     </div>
   );
