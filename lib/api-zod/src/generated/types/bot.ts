@@ -7,7 +7,7 @@
  */
 import type { BotOptionalVars } from './botOptionalVars';
 import type { BotRequiredVars } from './botRequiredVars';
-import type { BotSettingToggle } from './botSettingToggle';
+import type { BeraAiEnvField } from './beraAiEnvField';
 
 export interface Bot {
   id: number;
@@ -29,5 +29,5 @@ export interface Bot {
   startCommand?: string | null;
   version: number;
   createdAt: string;
-  settingToggles?: BotSettingToggle[];
+  envFields?: BeraAiEnvField[];
 }

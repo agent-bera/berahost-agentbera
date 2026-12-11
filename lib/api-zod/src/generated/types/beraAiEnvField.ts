@@ -10,9 +10,11 @@
  * A future successful regen will reproduce this file from the spec.
  */
 
-export interface BotSettingToggle {
+export interface BeraAiEnvField {
   env: string;
+  type: 'boolean' | 'text' | 'secret';
   label: string;
   desc: string;
-  default: boolean;
+  default?: string | boolean;
+  required?: boolean;
 }

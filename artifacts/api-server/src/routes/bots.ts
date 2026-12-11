@@ -2,7 +2,7 @@ import { Router } from "express";
 import { db, botsTable, platformSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { DEPLOYMENT_COSTS } from "../lib/coins";
-import { settingTogglesForBot } from "../lib/botSettings";
+import { envFieldsForBot } from "../lib/beraAiEnvFields";
 
 const router = Router();
 
@@ -32,10 +32,11 @@ function serializeBot(bot: typeof botsTable.$inferSelect, includeRepoUrl = false
     sessionGuideUrl: bot.sessionGuideUrl,
     sessionPrefix: bot.sessionPrefix,
     sqliteSettingsPaths: bot.sqliteSettingsPaths,
-    // Bera AI (cloud-bera) feature toggles — the 12 on/off env vars the
-    // deploy form and Config tab render as switches. Empty for other bots.
-    // The bot side reads the same env names with the same defaults.
-    settingToggles: settingTogglesForBot(bot.repoUrl),
+    // Bera AI (cloud-bera) per-field env definitions — identity, feature
+    // switches, AI keys — rendered per-field in the deploy form and Config
+    // tab. Empty for other bots. Deploy env is starting values only; the
+    // bot's DB wins after the first run and its commands flip live.
+    envFields: envFieldsForBot(bot.repoUrl),
     systemDeps: bot.systemDeps,
     startCommand: bot.startCommand,
     version: bot.version,

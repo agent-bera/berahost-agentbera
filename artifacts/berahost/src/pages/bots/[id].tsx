@@ -72,20 +72,56 @@ export default function BotDetails() {
   const [formData, setFormData] = useState<Record<string, string>>({});
   const [customName, setCustomName] = useState("");
 
-  // Bera AI feature toggles (bot.settingToggles, from GET /bots/:id).
-  // Pre-filled from each toggle's default; sent as env vars "1"/"0" on deploy.
-  const settingToggles = (bot as any)?.settingToggles as
-    | { env: string; label: string; desc: string; default: boolean }[]
+  // Bera AI env fields (bot.envFields, from GET /bots/:id) — identity,
+  // feature switches, and masked AI keys. Pre-filled from each field's
+  // default; deploy env is starting values only (the bot's DB wins after
+  // the first run; its WhatsApp commands flip settings live).
+  const envFields = bot?.envFields as
+    | {
+        env: string;
+        type: "boolean" | "text" | "secret";
+        label: string;
+        desc: string;
+        default?: string | boolean;
+        required?: boolean;
+      }[]
     | undefined;
-  const [toggleValues, setToggleValues] = useState<Record<string, boolean>>({});
-  const togglesKey = settingToggles?.map((t) => t.env).join(",");
+  const [fieldValues, setFieldValues] = useState<Record<string, string | boolean>>({});
+  const fieldsKey = envFields?.map((f) => f.env).join(",");
   useEffect(() => {
-    if (settingToggles && settingToggles.length > 0) {
-      setToggleValues(Object.fromEntries(settingToggles.map((t) => [t.env, t.default])));
+    if (envFields && envFields.length > 0) {
+      setFieldValues(
+        Object.fromEntries(
+          envFields.map((f) => [
+            f.env,
+            f.type === "boolean"
+              ? typeof f.default === "boolean"
+                ? f.default
+                : false
+              : typeof f.default === "string"
+                ? f.default
+                : "",
+          ]),
+        ),
+      );
     }
-  }, [togglesKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  
+  }, [fieldsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // PHONE_NUMBER (the pairing number, a template var) is pre-filled from
+  // OWNER_NUMBER so Bera types his number once — until he edits it by hand.
+  const hasPhoneVar =
+    !!bot?.requiredVars?.PHONE_NUMBER || !!bot?.optionalVars?.PHONE_NUMBER;
+  const [phoneEdited, setPhoneEdited] = useState(false);
+
+  const handleFieldChange = (env: string, value: string | boolean) => {
+    setFieldValues((prev) => ({ ...prev, [env]: value }));
+    if (env === "OWNER_NUMBER" && typeof value === "string" && hasPhoneVar && !phoneEdited) {
+      setFormData((prev) => ({ ...prev, PHONE_NUMBER: value }));
+    }
+  };
+
   const handleInputChange = (key: string, value: string) => {
+    if (key === "PHONE_NUMBER") setPhoneEdited(true);
     setFormData(prev => ({ ...prev, [key]: value }));
   };
 
@@ -105,16 +141,56 @@ export default function BotDetails() {
       }
     }
 
+    // Bera AI env fields: required ones (OWNER_NUMBER) must be filled.
+    if (envFields) {
+      const missing = envFields.filter(
+        (f) => f.required && String(fieldValues[f.env] ?? "").trim() === "",
+      );
+      if (missing.length > 0) {
+        toast({
+          title: "Missing Required Settings",
+          description: `Please fill in: ${missing.map((f) => f.label).join(", ")}`,
+          variant: "destructive",
+        });
+        return;
+      }
+    }
+
+    // If the pairing number was never typed, take it from OWNER_NUMBER.
+    const deployFormData = { ...formData };
+    if (
+      hasPhoneVar &&
+      !deployFormData.PHONE_NUMBER &&
+      typeof fieldValues.OWNER_NUMBER === "string" &&
+      fieldValues.OWNER_NUMBER.trim() !== ""
+    ) {
+      deployFormData.PHONE_NUMBER = (fieldValues.OWNER_NUMBER as string).trim();
+    }
+
     createDeploymentMutation.mutate({
       data: {
         botId,
-        // Feature toggles go out as env vars "1"/"0" — the bot reads the
-        // same names with the same defaults. Explicit toggle values win
-        // over anything typed in the optional-vars box.
+        // Env fields go out as env vars: booleans "true"/"false", non-empty
+        // text/secret trimmed. Explicit field values win over anything
+        // typed in the template-vars boxes above.
         envVars: {
-          ...formData,
+          ...deployFormData,
           ...Object.fromEntries(
-            Object.entries(toggleValues).map(([k, v]) => [k, v ? "1" : "0"]),
+            (envFields ?? []).flatMap((f) => {
+              const v = fieldValues[f.env];
+              if (f.type === "boolean") {
+                const b =
+                  typeof v === "boolean"
+                    ? v
+                    : typeof f.default === "boolean"
+                      ? f.default
+                      : false;
+                return [[f.env, b ? "true" : "false"]] as [string, string][];
+              }
+              return typeof v === "string" && v.trim() !== ""
+                ? [[f.env, v.trim()]] as [string, string][]
+                : [];
+            }),
           ),
         },
         customName: customName.trim() || undefined,
@@ -346,34 +422,100 @@ export default function BotDetails() {
                     ))}
                   </div>
                 )}
-                {settingToggles && settingToggles.length > 0 && (
-                  <div className="space-y-4 pt-4 border-t border-border/50">
-                    <h3 className="text-sm font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2">Bot Features</h3>
+                {envFields && envFields.length > 0 && (
+                  <div className="space-y-6 pt-4 border-t border-border/50">
                     <p className="text-[10px] text-muted-foreground font-mono">
-                      Set these before deploying. You can change them later from the deployment&apos;s
-                      Config tab (takes effect after a restart) or live from WhatsApp with the
-                      bot&apos;s own commands, once that bot update lands.
+                      Set these before deploying — they are the bot&apos;s starting values.
+                      The bot&apos;s own settings win after the first run, and its WhatsApp
+                      commands flip them live. Anti-delete stays per-chat, with .antidelete.
                     </p>
-                    <div className="space-y-3">
-                      {settingToggles.map((t) => (
-                        <div key={t.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
-                          <div>
-                            <Label htmlFor={`toggle-${t.env}`} className="font-mono text-xs">
-                              {t.label}
-                            </Label>
-                            <p className="text-[10px] text-muted-foreground font-mono">{t.desc}</p>
-                            <p className="text-[10px] text-muted-foreground/60 font-mono">{t.env} · default {t.default ? "on" : "off"}</p>
-                          </div>
-                          <Switch
-                            id={`toggle-${t.env}`}
-                            checked={toggleValues[t.env] ?? t.default}
-                            onCheckedChange={(checked) =>
-                              setToggleValues((prev) => ({ ...prev, [t.env]: checked }))
-                            }
-                          />
-                        </div>
-                      ))}
-                    </div>
+                    {(() => {
+                      const textFields = envFields.filter((f) => f.type === "text");
+                      const boolFields = envFields.filter((f) => f.type === "boolean");
+                      const secretFields = envFields.filter((f) => f.type === "secret");
+                      return (
+                        <>
+                          {textFields.length > 0 && (
+                            <div className="space-y-4">
+                              <h3 className="text-sm font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2">Your Details</h3>
+                              {textFields.map((f) => (
+                                <div key={f.env} className="space-y-2">
+                                  <Label htmlFor={`field-${f.env}`} className="font-mono text-xs">
+                                    {f.label}
+                                    {f.required && <span className="text-destructive"> *</span>}
+                                  </Label>
+                                  <Input
+                                    id={`field-${f.env}`}
+                                    value={String(fieldValues[f.env] ?? "")}
+                                    onChange={(e) => handleFieldChange(f.env, e.target.value)}
+                                    placeholder={f.desc}
+                                    className="font-mono"
+                                    required={f.required}
+                                  />
+                                  <p className="text-[10px] text-muted-foreground font-mono">
+                                    {f.desc} <span className="text-muted-foreground/60">{f.env}</span>
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {boolFields.length > 0 && (
+                            <div className="space-y-4">
+                              <h3 className="text-sm font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2">Bot Features</h3>
+                              <div className="space-y-3">
+                                {boolFields.map((f) => (
+                                  <div key={f.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
+                                    <div>
+                                      <Label htmlFor={`toggle-${f.env}`} className="font-mono text-xs">
+                                        {f.label}
+                                      </Label>
+                                      <p className="text-[10px] text-muted-foreground font-mono">{f.desc}</p>
+                                      <p className="text-[10px] text-muted-foreground/60 font-mono">{f.env} · default {f.default === true ? "on" : "off"}</p>
+                                    </div>
+                                    <Switch
+                                      id={`toggle-${f.env}`}
+                                      checked={
+                                        typeof fieldValues[f.env] === "boolean"
+                                          ? (fieldValues[f.env] as boolean)
+                                          : f.default === true
+                                      }
+                                      onCheckedChange={(checked) => handleFieldChange(f.env, checked)}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {secretFields.length > 0 && (
+                            <div className="space-y-4">
+                              <h3 className="text-sm font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2">AI Keys</h3>
+                              <p className="text-[10px] text-muted-foreground font-mono">
+                                Optional — leave blank if unused. Keys are sent to the bot only.
+                              </p>
+                              {secretFields.map((f) => (
+                                <div key={f.env} className="space-y-2">
+                                  <Label htmlFor={`field-${f.env}`} className="font-mono text-xs">
+                                    {f.label}
+                                  </Label>
+                                  <Input
+                                    id={`field-${f.env}`}
+                                    type="password"
+                                    autoComplete="off"
+                                    value={String(fieldValues[f.env] ?? "")}
+                                    onChange={(e) => handleFieldChange(f.env, e.target.value)}
+                                    placeholder={f.desc}
+                                    className="font-mono bg-background/30"
+                                  />
+                                  <p className="text-[10px] text-muted-foreground font-mono">
+                                    {f.desc} <span className="text-muted-foreground/60">{f.env}</span>
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
 

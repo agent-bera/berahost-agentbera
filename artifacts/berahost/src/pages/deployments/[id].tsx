@@ -651,14 +651,21 @@ export default function DeploymentConsole() {
               <form id="envForm" onSubmit={(e) => {
                 e.preventDefault();
                 // Strip empty optional-var values before saving so the bot's
-                // built-in defaults are used instead of blank strings in .env
+                // built-in defaults are used instead of blank strings in .env.
+                // Bera AI text/secret env fields are stripped the same way;
+                // boolean fields are always kept ("true"/"false").
                 const optKeys = new Set(
                   deployment.bot?.optionalVars
                     ? Object.keys(deployment.bot.optionalVars as Record<string,string>)
                     : []
                 );
+                const envFieldKeys = new Set(
+                  (((deployment.bot as any)?.envFields as { env: string; type: string }[] | undefined) ?? [])
+                    .filter((f) => f.type !== "boolean")
+                    .map((f) => f.env),
+                );
                 const filtered = Object.fromEntries(
-                  Object.entries(envVars).filter(([k, v]) => !optKeys.has(k) || v.trim() !== "")
+                  Object.entries(envVars).filter(([k, v]) => !(optKeys.has(k) || envFieldKeys.has(k)) || v.trim() !== "")
                 );
                 updateEnvMutation.mutate({ id: deploymentId, data: { envVars: filtered } });
               }} className="space-y-6">
@@ -723,53 +730,119 @@ export default function DeploymentConsole() {
                   </div>
                 )}
 
-                {/* ── BOT FEATURES (Bera AI toggles) ── */}
+                {/* ── BERA AI SETTINGS (per-field env definitions) ── */}
                 {/* PUT /deployments/:id/env only merges the stored env — it does
-                    NOT restart the bot, so toggles saved here take effect on
-                    the next restart. The bot's own WhatsApp commands flip the
-                    same settings live without a restart, once that bot update
-                    lands. Values are kept in envVars so the SAVE CONFIGURATION
-                    button below saves them together with the other vars. */}
-                {((deployment.bot as any)?.settingToggles as
-                  | { env: string; label: string; desc: string; default: boolean }[]
-                  | undefined)?.length ? (
-                  <div className="space-y-4">
-                    <h3 className="text-xs font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2 tracking-widest">
-                      Bot Features
-                    </h3>
-                    <p className="text-[10px] font-mono text-muted-foreground">
-                      Saved with the configuration below — restart the bot after saving for
-                      changes to take effect. The bot&apos;s WhatsApp commands flip the same
-                      settings live without a restart, once that bot update lands.
-                    </p>
-                    <div className="space-y-3">
-                      {((deployment.bot as any).settingToggles as { env: string; label: string; desc: string; default: boolean }[]).map((t) => {
-                        const raw = envVars[t.env];
-                        const checked = raw == null || raw.trim() === ""
-                          ? t.default
-                          : raw.trim().toLowerCase() === "1" || raw.trim().toLowerCase() === "true";
-                        return (
-                          <div key={t.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
-                            <div>
-                              <Label htmlFor={`toggle-${t.env}`} className="font-mono text-xs">
-                                {t.label}
-                              </Label>
-                              <p className="text-[10px] text-muted-foreground font-mono">{t.desc}</p>
-                              <p className="text-[10px] text-muted-foreground/60 font-mono">{t.env} · default {t.default ? "on" : "off"}</p>
-                            </div>
-                            <Switch
-                              id={`toggle-${t.env}`}
-                              checked={checked}
-                              onCheckedChange={(on) =>
-                                setEnvVars((prev) => ({ ...prev, [t.env]: on ? "1" : "0" }))
-                              }
-                            />
+                    NOT restart the bot, so these take effect on the next restart.
+                    The bot's own WhatsApp commands flip the same settings live
+                    without a restart. Values are kept in envVars so the SAVE
+                    CONFIGURATION button below saves them together with the
+                    other vars. Deploy env is starting values only — the bot's
+                    DB wins after the first run. Anti-delete stays per-chat
+                    via .antidelete; there is no global toggle here. */}
+                {(() => {
+                  const envFields = (deployment.bot as any)?.envFields as
+                    | {
+                        env: string;
+                        type: "boolean" | "text" | "secret";
+                        label: string;
+                        desc: string;
+                        default?: string | boolean;
+                        required?: boolean;
+                      }[]
+                    | undefined;
+                  if (!envFields?.length) return null;
+                  const textFields = envFields.filter((f) => f.type === "text");
+                  const boolFields = envFields.filter((f) => f.type === "boolean");
+                  const secretFields = envFields.filter((f) => f.type === "secret");
+                  const boolChecked = (f: (typeof envFields)[number]) => {
+                    const raw = envVars[f.env];
+                    if (raw == null || raw.trim() === "") return f.default === true;
+                    const v = raw.trim().toLowerCase();
+                    return v === "1" || v === "true" || v === "yes" || v === "on";
+                  };
+                  return (
+                    <div className="space-y-6">
+                      <h3 className="text-xs font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2 tracking-widest">
+                        Bera AI Settings
+                      </h3>
+                      <p className="text-[10px] font-mono text-muted-foreground">
+                        Saved with the configuration below — restart the bot after saving for
+                        changes to take effect. The bot&apos;s WhatsApp commands flip the same
+                        settings live without a restart.
+                      </p>
+                      {textFields.length > 0 && (
+                        <div className="space-y-4">
+                          <h4 className="text-xs font-bold font-mono text-muted-foreground uppercase">Your Details</h4>
+                          <div className="grid gap-4 sm:grid-cols-2">
+                            {textFields.map((f) => (
+                              <div key={f.env} className="space-y-1.5">
+                                <Label htmlFor={`cfg-${f.env}`} className="font-mono text-[10px] text-muted-foreground uppercase">
+                                  {f.label}
+                                  {f.required && <span className="text-destructive"> *</span>}
+                                </Label>
+                                <Input
+                                  id={`cfg-${f.env}`}
+                                  value={envVars[f.env] ?? (typeof f.default === "string" ? f.default : "")}
+                                  onChange={(e) => setEnvVars((prev) => ({ ...prev, [f.env]: e.target.value }))}
+                                  placeholder={f.desc}
+                                  className="font-mono text-xs h-8 bg-background/50 border-border/50"
+                                />
+                                <p className="text-[10px] text-muted-foreground font-mono">{f.env}</p>
+                              </div>
+                            ))}
                           </div>
-                        );
-                      })}
+                        </div>
+                      )}
+                      {boolFields.length > 0 && (
+                        <div className="space-y-3">
+                          <h4 className="text-xs font-bold font-mono text-muted-foreground uppercase">Bot Features</h4>
+                          {boolFields.map((f) => (
+                            <div key={f.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
+                              <div>
+                                <Label htmlFor={`cfg-toggle-${f.env}`} className="font-mono text-xs">
+                                  {f.label}
+                                </Label>
+                                <p className="text-[10px] text-muted-foreground font-mono">{f.desc}</p>
+                                <p className="text-[10px] text-muted-foreground/60 font-mono">{f.env} · default {f.default === true ? "on" : "off"}</p>
+                              </div>
+                              <Switch
+                                id={`cfg-toggle-${f.env}`}
+                                checked={boolChecked(f)}
+                                onCheckedChange={(on) =>
+                                  setEnvVars((prev) => ({ ...prev, [f.env]: on ? "true" : "false" }))
+                                }
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {secretFields.length > 0 && (
+                        <div className="space-y-4">
+                          <h4 className="text-xs font-bold font-mono text-muted-foreground uppercase">AI Keys</h4>
+                          <div className="grid gap-4 sm:grid-cols-2">
+                            {secretFields.map((f) => (
+                              <div key={f.env} className="space-y-1.5">
+                                <Label htmlFor={`cfg-${f.env}`} className="font-mono text-[10px] text-muted-foreground uppercase">
+                                  {f.label}
+                                </Label>
+                                <Input
+                                  id={`cfg-${f.env}`}
+                                  type="password"
+                                  autoComplete="off"
+                                  value={envVars[f.env] ?? ""}
+                                  onChange={(e) => setEnvVars((prev) => ({ ...prev, [f.env]: e.target.value }))}
+                                  placeholder={f.desc}
+                                  className="font-mono text-xs h-8 bg-background/50 border-border/50"
+                                />
+                                <p className="text-[10px] text-muted-foreground font-mono">{f.env}</p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ) : null}
+                  );
+                })()}
 
                 {/* ── OPTIONAL VARIABLES ── */}
                 {deployment.bot?.optionalVars && Object.entries(deployment.bot.optionalVars as Record<string, string>).length > 0 && (

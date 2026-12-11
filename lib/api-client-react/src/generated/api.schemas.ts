@@ -102,20 +102,22 @@ export interface Bot {
   version: number;
   createdAt: string;
   /**
-   * Bera AI (cloud-bera) feature toggles; empty for other bots.
+   * Bera AI (cloud-bera) per-field env definitions; empty for other bots.
    * NOTE: hand-synced from openapi.yaml — `pnpm run codegen` currently
    * fails on a pre-existing duplicate `/payments/domain` key in the spec,
    * so this was added manually in orval style. A future successful regen
    * will reproduce it from the spec.
    */
-  settingToggles?: BotSettingToggle[];
+  envFields?: BeraAiEnvField[];
 }
 
-export interface BotSettingToggle {
+export interface BeraAiEnvField {
   env: string;
+  type: 'boolean' | 'text' | 'secret';
   label: string;
   desc: string;
-  default: boolean;
+  default?: string | boolean;
+  required?: boolean;
 }
 
 /**
