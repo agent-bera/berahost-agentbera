@@ -8,6 +8,7 @@ import { db, webDeploymentsTable, domainOrdersTable, usersTable } from "@workspa
 import { and, eq } from "drizzle-orm";
 import { logger } from "./logger";
 import { decryptGithubToken } from "./github";
+import { publicBaseUrl as publicBaseUrlShared } from "./publicUrl";
 import { isSubscriptionActive } from "./subscriptions";
 
 const execFileAsync = promisify(execFile);
@@ -143,7 +144,7 @@ async function downloadGithubRepository(repoUrl: string, branch: string, root: s
 }
 
 function publicBaseUrl() {
-  return (process.env.PUBLIC_URL || process.env.FRONTEND_URL || (process.env.REPLIT_DOMAINS ? `https://${process.env.REPLIT_DOMAINS.split(",")[0]}` : "") || "https://berahost-gbyspbc3.manus.space").replace(/\/$/, "");
+  return publicBaseUrlShared();
 }
 
 export function webUrl(slug: string) { return `${publicBaseUrl()}/web/${slug}`; }
