@@ -9,7 +9,8 @@ const router = Router();
 const ALLOWED_SCOPES = ["read", "write", "payments"] as const;
 type ApiScope = (typeof ALLOWED_SCOPES)[number];
 
-function hashKey(key: string): string {
+/** SHA-256 of a raw API key — only the hash is stored. Reused by /auth/login-key. */
+export function hashKey(key: string): string {
   return crypto.createHash("sha256").update(key).digest("hex");
 }
 

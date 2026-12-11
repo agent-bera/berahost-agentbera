@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { db, deploymentsTable, usersTable } from "@workspace/db";
 import { eq, desc, and, sql } from "drizzle-orm";
+import { requireAny } from "../middlewares/requireAuth";
 
 const router = Router();
 
@@ -43,7 +44,10 @@ router.get("/leaderboard", async (_req, res): Promise<void> => {
   res.json(leaderboard.slice(0, 50));
 });
 
-router.get("/leaderboard/my-score", async (req, res): Promise<void> => {
+// Was session-only with no auth middleware at all, so (req as any).user was
+// never set and it always answered 401. Now accepts a session or an API key
+// with read scope, like the rest of the customer API.
+router.get("/leaderboard/my-score", requireAny("read"), async (req, res): Promise<void> => {
   const userId = (req as any).user?.id;
   if (!userId) {
     res.status(401).json({ error: "Not authenticated" });

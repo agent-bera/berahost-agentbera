@@ -107,11 +107,50 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /auth/login-key:
+    post:
+      operationId: loginKey
+      x-api-key-accessible: false
+      x-api-key-access: Not available using customer API keys
+      security: []
+      tags: [auth]
+      summary: Login with email/password and mint an app API key (native apps)
+      description: >
+        Same credential check as /auth/login, but instead of a session cookie
+        it mints a customer API key (name "BeraHost app", scopes read + write)
+        and returns the raw key once, like POST /api-keys. Only the SHA-256
+        hash is stored. Each login mints a fresh key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginBody"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginKeyResponse"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /auth/me:
     get:
       operationId: getMe
-      x-api-key-accessible: false
-      x-api-key-access: Not available using customer API keys
+      x-api-key-accessible: true
+      x-api-key-access: Session or API key (read scope for /auth/me, write scope for profile and password)
       security: []
       tags: [auth]
       summary: Get current user
@@ -132,8 +171,8 @@ paths:
   /auth/profile:
     put:
       operationId: updateProfile
-      x-api-key-accessible: false
-      x-api-key-access: Not available using customer API keys
+      x-api-key-accessible: true
+      x-api-key-access: Session or API key (read scope for /auth/me, write scope for profile and password)
       security: []
       tags: [auth]
       summary: Update display name, avatar, and phone
@@ -160,8 +199,8 @@ paths:
   /auth/change-password:
     post:
       operationId: changePassword
-      x-api-key-accessible: false
-      x-api-key-access: Not available using customer API keys
+      x-api-key-accessible: true
+      x-api-key-access: Session or API key (read scope for /auth/me, write scope for profile and password)
       security: []
       tags: [auth]
       summary: Change password
@@ -2798,6 +2837,8 @@ components:
           type: string
         password:
           type: string
+        displayName:
+          type: ["string", "null"]
         phone:
           type: ["string", "null"]
         referralCode:
@@ -2805,6 +2846,38 @@ components:
       required:
         - email
         - password
+
+    LoginKeyResponse:
+      type: object
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        apiKey:
+          type: object
+          properties:
+            id:
+              type: integer
+            key:
+              type: string
+            name:
+              type: string
+            scopes:
+              type: array
+              items:
+                type: string
+            createdAt:
+              type: string
+              format: date-time
+          required:
+            - id
+            - key
+            - name
+            - scopes
+        message:
+          type: string
+      required:
+        - user
+        - apiKey
 
     LoginBody:
       type: object
@@ -2869,6 +2942,17 @@ components:
           type: integer
         createdAt:
           type: string
+        envFields:
+          type: array
+          description: >
+            Bera AI (cloud-bera) per-field env definitions — identity,
+            feature switches, and masked AI keys — rendered per-field in
+            the deploy form and Config tab. Empty for every other bot.
+            Each entry is a BeraAiEnvField. Deploy env is starting values
+            only; the bot's DB wins after the first run and its WhatsApp
+            commands flip settings live.
+          items:
+            $ref: '#/components/schemas/BeraAiEnvField'
       required:
         - id
         - name
@@ -2877,6 +2961,43 @@ components:
         - isFeatured
         - version
         - createdAt
+
+    BeraAiEnvField:
+      type: object
+      description: >
+        One Bera AI deploy-time env field. The platform writes the chosen
+        value as env var `env` at deploy time and via PUT
+        /deployments/{id}/env — booleans as "true"/"false", empty
+        text/secret fields omitted so the bot's built-in defaults apply.
+        Deploy env is starting values only; the bot's DB wins after the
+        first run and its WhatsApp commands flip the same settings live.
+        Anti-delete is per-chat via .antidelete and has no field here.
+      properties:
+        env:
+          type: string
+          example: AUTO_STATUS_VIEW
+        type:
+          type: string
+          enum: [boolean, text, secret]
+          example: boolean
+        label:
+          type: string
+          example: Auto-view statuses
+        desc:
+          type: string
+          example: View your contacts' statuses automatically
+        default:
+          description: Starting value when the user leaves the field alone.
+          type: [string, boolean]
+          example: true
+        required:
+          type: boolean
+          example: false
+      required:
+        - env
+        - type
+        - label
+        - desc
 
     CreateBotBody:
       type: object
