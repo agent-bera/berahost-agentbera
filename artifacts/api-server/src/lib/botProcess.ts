@@ -7,6 +7,7 @@ import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
 import { patchReconnectBackoff } from "./reconnectBackoff";
+import { isConnectionReplaced } from "./connectionReplaced";
 
 /** Strip ANSI/VT100 escape codes so terminal colours show as plain text in the log viewer */
 function stripAnsi(str: string): string {
@@ -1455,11 +1456,9 @@ try {
 
         // Detect WhatsApp 440 "Connection Replaced" — another device has taken the session.
         // Flag this so the exit handler knows NOT to auto-restart (it would just bounce forever).
-        if (
-          lower.includes("connection replaced") ||
-          lower.includes("440") ||
-          lower.includes("stream errored") && lower.includes("conflict")
-        ) {
+        // Uses isConnectionReplaced(): a bare includes("440") false-flagged pnpm counters
+        // ("reused 440") as a replaced session and wrongly skipped auto-restart.
+        if (isConnectionReplaced(clean)) {
           connectionReplacedIds.add(deploymentId);
           await emitLog(
             deploymentId,
