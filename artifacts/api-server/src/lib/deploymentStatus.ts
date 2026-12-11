@@ -52,6 +52,33 @@ export function formatEnvFile(envVars: Record<string, string>): string {
     .join("\n") + "\n";
 }
 
+/** Database env keys that must never leak from the platform into a bot. */
+export const DATABASE_ENV_KEYS = [
+  "DATABASE_URL",
+  "PGHOST",
+  "PGPORT",
+  "PGUSER",
+  "PGPASSWORD",
+  "PGDATABASE",
+] as const;
+
+/**
+ * Database env for a bot spawn: ONLY values the user explicitly set on the
+ * deployment pass through. The platform's own DATABASE_URL/PG* (its
+ * production database) must never leak into a bot, so unset keys are forced
+ * undefined — but a user-set value is theirs and must be honoured (silently
+ * stripping it broke bots that keep state/auth in their own database).
+ */
+export function userDatabaseEnv(
+  envVars: Record<string, string>,
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const key of DATABASE_ENV_KEYS) {
+    out[key] = envVars[key] ? envVars[key] : undefined;
+  }
+  return out;
+}
+
 export interface PsMetrics {
   cpu: number;
   memMb: number;

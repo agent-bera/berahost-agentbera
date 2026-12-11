@@ -8,6 +8,8 @@ import {
   isValidEnvKey,
   formatEnvFile,
   parsePsMetrics,
+  userDatabaseEnv,
+  DATABASE_ENV_KEYS,
 } from "./deploymentStatus.ts";
 
 test("launch marker flips deploying -> running only at bot launch", () => {
@@ -64,4 +66,27 @@ test("ps metrics sum the whole process group", () => {
   assert.deepEqual(parsePsMetrics(out), { cpu: 14, memMb: 136, threads: 16 });
   assert.deepEqual(parsePsMetrics(""), { cpu: 0, memMb: 0, threads: 0 });
   assert.deepEqual(parsePsMetrics("garbage line here"), { cpu: 0, memMb: 0, threads: 0 });
+});
+
+test("user-set DATABASE_URL/PG* pass through, platform values never leak", () => {
+  // User set nothing: every key forced undefined, overriding platform env
+  // when spread after process.env in the spawn env.
+  const none = userDatabaseEnv({ OWNER_NUMBER: "254116763755" });
+  for (const key of DATABASE_ENV_KEYS) assert.equal(none[key], undefined);
+  const mergedNone = { DATABASE_URL: "postgres://platform-secret", ...none };
+  assert.equal(mergedNone.DATABASE_URL, undefined);
+
+  // User set their own: exactly those values pass, others stay blocked.
+  const mine = userDatabaseEnv({
+    DATABASE_URL: "postgres://user-db",
+    PGHOST: "db.example.com",
+  });
+  assert.equal(mine.DATABASE_URL, "postgres://user-db");
+  assert.equal(mine.PGHOST, "db.example.com");
+  assert.equal(mine.PGPASSWORD, undefined);
+  const mergedMine = { DATABASE_URL: "postgres://platform-secret", ...mine };
+  assert.equal(mergedMine.DATABASE_URL, "postgres://user-db");
+
+  // Empty string counts as unset — never pass a blank over the block.
+  assert.equal(userDatabaseEnv({ DATABASE_URL: "" }).DATABASE_URL, undefined);
 });

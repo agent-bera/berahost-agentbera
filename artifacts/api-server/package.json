@@ -8,7 +8,7 @@
     "build": "node ./build.mjs",
     "start": "node --enable-source-maps ./dist/index.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test src/lib/deploymentStatus.test.ts"
+    "test": "node --test src/lib/deploymentStatus.test.ts src/lib/rateLimit.test.ts src/lib/reconnectBackoff.test.ts"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
@@ -22,14 +22,14 @@
     "drizzle-orm": "catalog:",
     "express": "^5",
     "express-session": "^1.19.0",
-    "multer": "^2.5.0",
+    "multer": "^2.2.0",
     "pino": "^9",
     "pino-http": "^10",
     "qrcode": "^1.5.4",
-    "socket.io": "^4.8.4",
+    "socket.io": "^4.8.3",
     "zod": "catalog:",
     "@sparticuz/chromium": "^126.0.0",
-    "puppeteer-core": "^26.1.0"
+    "puppeteer-core": "^22.15.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",

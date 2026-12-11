@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, githubWebhooksTable, deploymentsTable, botsTable, usersTable, webDeploymentsTable } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
 import { requireAny, requireAuth } from "../middlewares/requireAuth";
+import { apiRateLimit } from "../lib/rateLimit";
 import { stopBotProcess, startBotProcess } from "../lib/botProcess";
 import { decryptGithubToken, deleteGithubWebhook, encryptGithubToken, getGithubIdentity, listGithubBranches, listGithubRepositories, managedGithubWebhookUrl, removeWebDeploymentWebhook, revokeGithubToken } from "../lib/github";
 import { redeployWebDeployment } from "../lib/webProcess";
@@ -29,7 +30,13 @@ router.get("/github/status", requireAny("read"), async (req, res): Promise<void>
 // access token, it is verified against GitHub, and then stored ENCRYPTED
 // in the same field OAuth uses — every consumer (deploys, Agent Bera)
 // works identically, and the token is never returned by the API again.
-router.post("/github/token", requireAuth, async (req, res): Promise<void> => {
+//
+// API-key access (write scope): the mobile app sends the token the user
+// pasted there over HTTPS. The token value is never logged and is only
+// held in memory long enough to verify it against GitHub; only the
+// encrypted form is stored. Rate-limited to 10 attempts/hour per user
+// so a key cannot be used to probe tokens.
+router.post("/github/token", requireAny("write"), apiRateLimit("github-token", 10, 3_600_000), async (req, res): Promise<void> => {
   const user = (req as any).user;
   const token = String(req.body?.token || "").trim();
   if (token.length < 20 || token.length > 255 || /\s/.test(token)) {
@@ -76,13 +83,17 @@ router.get("/github/repos/branches", requireAny("read"), async (req, res): Promi
   catch (error: any) { res.status(502).json({ error: error?.message || "Unable to load repository branches." }); }
 });
 
-router.post("/github/disconnect", requireAuth, async (req, res): Promise<void> => {
+// API-key access (write scope): same ownership rules as the session flow —
+// only the key owner's own GitHub link is removed, webhooks are detached
+// and the stored token is revoked at GitHub where possible.
+router.post("/github/disconnect", requireAny("write"), apiRateLimit("github-disconnect", 10, 3_600_000), async (req, res): Promise<void> => {
   const user = (req as any).user;
   const token = decryptGithubToken(user.githubAccessTokenEncrypted);
   const deployments = await db.select({ id: webDeploymentsTable.id }).from(webDeploymentsTable).where(eq(webDeploymentsTable.userId, user.id));
   for (const deployment of deployments) await removeWebDeploymentWebhook(deployment.id).catch(() => {});
   if (token) await revokeGithubToken(token).catch(() => {});
   await db.update(usersTable).set({ githubId: null, githubLogin: null, githubAvatarUrl: null, githubAccessTokenEncrypted: null }).where(eq(usersTable.id, user.id));
+  logger.info({ userId: user.id }, "GitHub disconnected");
   res.json({ message: "GitHub disconnected" });
 });
 

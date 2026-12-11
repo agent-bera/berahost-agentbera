@@ -1340,6 +1340,52 @@ paths:
         "200": { description: Payment initiated }
         "400": { description: Invalid order or phone }
         "502": { description: PayHero unavailable }
+  /github/token:
+    post:
+      operationId: connectGithubWithToken
+      tags: [customer-api]
+      summary: "Connect GitHub with a user-supplied personal access token. The token is verified against GitHub, stored encrypted, and never returned."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+        "409":
+          description: GitHub account already connected to another BeraHost account
+        "429":
+          description: Too many connect attempts
+  /github/disconnect:
+    post:
+      operationId: disconnectGithub
+      tags: [customer-api]
+      summary: "Disconnect GitHub from the key owner's account; detaches webhooks and revokes the stored token where possible."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
   /deployments/{id}/clone:
     post:
       operationId: customerCloneDeployment
@@ -1487,6 +1533,29 @@ paths:
           description: Insufficient scope, ownership, or plan entitlement
         "404":
           description: Resource not found or not owned
+  /deployments/{id}/paircode:
+    get:
+      operationId: getDeploymentPaircode
+      tags: [customer-api]
+      summary: "Read the latest WhatsApp pairing code detected in an owned deployment's logs. The bot logs the code when it has no session; BeraHost does not generate it. Returns {code: null} when none has been detected; the code is cleared when the bot connects."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+        "429":
+          description: Too many requests
   /deployments/{id}/schedule:
     get:
       operationId: getDeploymentSchedule
@@ -2027,6 +2096,31 @@ paths:
           description: Insufficient scope, ownership, or plan entitlement
         "404":
           description: Resource not found or not owned
+  /redeem-codes/redeem:
+    post:
+      operationId: redeemCode
+      tags: [customer-api]
+      summary: "Redeem a plan code for the key owner's account. Idempotent per user; invalid, expired, used, or limit-reached codes answer 409."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "403":
+          description: Insufficient scope, ownership, or plan entitlement
+        "404":
+          description: Resource not found or not owned
+        "409":
+          description: Code invalid, expired, already redeemed, or redemption limit reached
+        "429":
+          description: Too many redemption attempts
   /github/status:
     get:
       operationId: getGithubStatus

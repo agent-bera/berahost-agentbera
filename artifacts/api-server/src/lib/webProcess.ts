@@ -322,7 +322,7 @@ export async function handleWebRequest(req: any, res: any, next: any): Promise<v
     // Never forward the original Content-Length: fetch computes it from the
     // body actually sent. A stale length is what made targets hang.
     delete headers["content-length"];
-    const response = await fetch(target, { method: req.method, headers: headers as any, body, redirect: "manual" });
+    const response = await fetch(target, { method: req.method, headers: headers as any, body: body as any, redirect: "manual" });
     res.status(response.status);
     response.headers.forEach((value, key) => {
       const lowerKey = key.toLowerCase();
