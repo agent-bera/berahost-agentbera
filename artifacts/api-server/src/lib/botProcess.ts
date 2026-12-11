@@ -6,6 +6,7 @@ import { db, deploymentsTable, botLogsTable, sessionBackupsTable } from "@worksp
 import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
+import { patchReconnectBackoff } from "./reconnectBackoff";
 
 /** Strip ANSI/VT100 escape codes so terminal colours show as plain text in the log viewer */
 function stripAnsi(str: string): string {
@@ -332,6 +333,22 @@ const connectionReplacedIds = new Set<number>();
 // one of the limited crash-restart attempts.
 const forceRestartIds = new Set<number>();
 
+// Deployments whose last exit was a cloud-bera "Duplicate WhatsApp session
+// blocked" — the DB session lease (BERA_DB_SESSION_LEASE) is still held by
+// a previous instance. Restarting immediately would fail again (lease TTL
+// is 90 s), so the exit handler waits past the TTL instead of burning the
+// crash budget. See the exit handler's lease branch.
+const leaseBlockedIds = new Set<number>();
+
+// Consecutive lease-blocked restarts per deployment. Reset on successful
+// WhatsApp connect. Capped at 5 — after that the bot stays crashed with a
+// message telling the owner another instance still holds the lease.
+const leaseBlockedAttempts = new Map<number, number>();
+
+// Last wall-clock save of the Baileys session archive per deployment, so
+// the save-on-connect hook never hammers the DB on a flapping connection.
+const lastSessionSaveAt = new Map<number, number>();
+
 // Deployments that crashed with EADDRINUSE (port already in use).
 // The deterministic port allocator should prevent this, but it can still
 // happen if an OS-level process (e.g. a zombie from a previous server run)
@@ -596,6 +613,39 @@ export async function startBotProcess(
 
   await emitLog(deploymentId, `[BERAHOST] Deploying bot...`, "info");
 
+  // ─── One live socket per deployment (session lease, process level) ──────
+  // If a previous instance still holds this deployment's deterministic port
+  // (orphan after a platform restart, or a PM2-daemonised child the group
+  // kill missed), stop it BEFORE cloning/installing. The old code only
+  // fuser-killed the port at the END of a ~7-minute install, so two live
+  // sockets shared one session for minutes — WhatsApp answers with 440
+  // "Connection Replaced", and the redeploy wiped the session files.
+  // The in-memory runningProcesses guard above cannot see orphans.
+  const botPortEarly = botPortForDeployment(deploymentId);
+  let portOccupied = false;
+  try {
+    await execAsync(`fuser ${botPortEarly}/tcp 2>/dev/null`, { timeout: 5000 });
+    portOccupied = true; // fuser exits 0 only when something holds the port
+  } catch {
+    portOccupied = false; // exit 1 → free, or fuser missing
+  }
+  if (portOccupied) {
+    await emitLog(
+      deploymentId,
+      `[BERAHOST] Port ${botPortEarly} is still held by a previous instance — stopping it before redeploy (prevents two live sockets / error 440)...`,
+      "warn"
+    ).catch(() => {});
+    await execAsync(`fuser -k ${botPortEarly}/tcp 2>/dev/null || true`, { timeout: 5000 });
+    for (let i = 0; i < 20; i++) {
+      try {
+        await execAsync(`fuser ${botPortEarly}/tcp 2>/dev/null`, { timeout: 5000 });
+        await new Promise((r) => setTimeout(r, 500));
+      } catch {
+        break; // port free
+      }
+    }
+  }
+
   try {
     // Clone or update repo.
     // Always use --depth=1 (shallow) so we only fetch the latest commit — large bots
@@ -613,6 +663,12 @@ export async function startBotProcess(
       // Must remove the existing directory first, or git clone will refuse to
       // write into a non-empty path ("destination path already exists").
       await emitLog(deploymentId, `[BERAHOST] Cloning repository (shallow)...`, "info");
+      // ── Save the live session BEFORE wiping the directory ──────────────
+      // The old process may still be running with a session that was never
+      // saved (sessions only save on exit). rm -rf would destroy the only
+      // copy — that is how deployment 2 lost its 08:52 session on the
+      // 08:58 redeploy and needed a re-pair.
+      await saveSessionState(deploymentId, deployPath).catch(() => {});
       try {
         await fs.rm(deployPath, { recursive: true, force: true });
       } catch { /* ignore — directory may not exist */ }
@@ -637,8 +693,41 @@ export async function startBotProcess(
     // Assign a collision-free port from the pool (3100-5999 = 2900 slots)
     const botPort = allocatePort(deploymentId);
 
+    // ─── DB-backed WhatsApp auth + session lease, on by default ────────────
+    // cloud-bera-family bots (setenv.js mentions BERA_DB_AUTH_STATE) keep
+    // their WhatsApp creds in local session files unless these are set — so
+    // every redeploy/reclone wipes the session and forces a re-pair, and a
+    // second live socket causes error 440 instead of being blocked. Default
+    // both to "1": encrypted Postgres auth state (survives redeploys) + a
+    // 90 s lease that blocks a duplicate instance at startup. An explicit
+    // user value — including "0" to opt out — always wins. Other bots never
+    // see these names (detection requires setenv.js to mention them).
+    let effectiveEnv = envVars;
+    try {
+      const setenv = await fs.readFile(path.join(deployPath, "setenv.js"), "utf8");
+      if (setenv.includes("BERA_DB_AUTH_STATE")) {
+        const defaulted: string[] = [];
+        if (envVars["BERA_DB_AUTH_STATE"] == null) defaulted.push("BERA_DB_AUTH_STATE=1");
+        if (envVars["BERA_DB_SESSION_LEASE"] == null) defaulted.push("BERA_DB_SESSION_LEASE=1");
+        effectiveEnv = {
+          ...envVars,
+          BERA_DB_AUTH_STATE: envVars["BERA_DB_AUTH_STATE"] ?? "1",
+          BERA_DB_SESSION_LEASE: envVars["BERA_DB_SESSION_LEASE"] ?? "1",
+        };
+        if (defaulted.length > 0) {
+          await emitLog(
+            deploymentId,
+            `[BERAHOST] DB-backed WhatsApp auth + session lease on by default (${defaulted.join(", ")}). The session now survives redeploys and a second instance is blocked instead of causing error 440. Set either to 0 in env vars to opt out.`,
+            "info"
+          ).catch(() => {});
+        }
+      }
+    } catch {
+      // No setenv.js — not a cloud-bera-family bot, leave env untouched.
+    }
+
     // Write .env file so the bot and any child process managers can read it
-    const envContent = formatEnvFile({ ...envVars, PORT: String(botPort) });
+    const envContent = formatEnvFile({ ...effectiveEnv, PORT: String(botPort) });
     await fs.writeFile(path.join(deployPath, ".env"), envContent);
 
     // Kill any stale PM2 daemon from a previous run (old default PM2 home)
@@ -1064,6 +1153,29 @@ for (const candidate of candidates) {
     const giftedBaileysPatchPath = path.join(deployPath, ".berahost_gifted_baileys_patch.cjs");
     await fs.writeFile(giftedBaileysPatchPath, giftedBaileysPatchContent);
 
+    // ─── cloud-bera reconnect-backoff patch ──────────────────────────────────
+    // cloud-bera reconnects on a FIXED 5–8 s delay after every disconnect, so
+    // a 515 / pre-key storm re-handshakes for minutes and WhatsApp answers
+    // 429s. The transform lives in lib/reconnectBackoff.ts (unit-tested) and
+    // is embedded here via toString() — the function is self-contained, so
+    // the deployed patch and the test can never drift. Only files with the
+    // exact cloud-bera patterns are touched; everything else no-ops.
+    const reconnectBackoffPatchContent = `
+const fs = require('fs');
+const patchReconnectBackoff = ${patchReconnectBackoff.toString()};
+const target = './Connection/start.js';
+if (!fs.existsSync(target)) { console.log('[BERAHOST] Reconnect-backoff patch: no Connection/start.js — skipping'); return; }
+try {
+  const before = fs.readFileSync(target, 'utf8');
+  const after = patchReconnectBackoff(before);
+  if (after === null) { console.log('[BERAHOST] Reconnect-backoff patch: patterns not found or already patched — skipping'); return; }
+  fs.writeFileSync(target, after);
+  console.log('[BERAHOST] Applied reconnect-backoff patch to Connection/start.js (515/408 retries now back off exponentially, cap 120s)');
+} catch (e) { console.log('[BERAHOST] Reconnect-backoff patch failed: ' + (e && e.message)); }
+`.trim();
+    const reconnectBackoffPatchPath = path.join(deployPath, ".berahost_reconnect_backoff_patch.cjs");
+    await fs.writeFile(reconnectBackoffPatchPath, reconnectBackoffPatchContent);
+
     // ─── preload.js patch (Node.js 24 crypto compat) ─────────────────────────
     // Flash-MD and some other bots ship a minified `preload.js` that does:
     //   global.crypto = require('crypto')
@@ -1211,6 +1323,9 @@ for (const candidate of candidates) {
       // Apply gifted-baileys AES-GCM patch (only modifies files if needed; safe to re-run)
       `echo "[BERAHOST] Applying library patches..."`,
       `node .berahost_gifted_baileys_patch.cjs 2>/dev/null || true`,
+      // Apply cloud-bera reconnect-backoff patch (only modifies
+      // Connection/start.js when the exact patterns match; safe to re-run)
+      `node .berahost_reconnect_backoff_patch.cjs 2>/dev/null || true`,
       `echo "[BERAHOST] Running pre-start settings injection..."`,
       `node .berahost_preinject.cjs 2>/dev/null || true`,
       // Kill any zombie process that may be occupying our deterministic port.
@@ -1225,7 +1340,9 @@ for (const candidate of candidates) {
       cwd: deployPath,
       env: {
         ...process.env,
-        ...envVars,
+        // effectiveEnv = user env + defaulted BERA_DB_AUTH_STATE /
+        // BERA_DB_SESSION_LEASE (see above). User values always win.
+        ...effectiveEnv,
         NODE_ENV: "production",
         PORT: String(botPort),
         // Give each deployment its own PM2 home in case pm2 is still used transitively
@@ -1309,6 +1426,23 @@ for (const candidate of candidates) {
           // Bot is now live on WhatsApp — cancel the startup watchdog entirely.
           // An idle bot (no incoming messages) is silent by design, not stuck.
           clearWatchdog(deploymentId);
+          // A 440 seen earlier was transient (the bot's own in-process
+          // reconnect briefly shows two sockets). The bot recovered, so the
+          // flag must not poison the NEXT exit into "don't restart".
+          connectionReplacedIds.delete(deploymentId);
+          // A successful connect proves no other instance holds the lease.
+          leaseBlockedAttempts.delete(deploymentId);
+          // ── Save the session NOW, not only on exit ──────────────────────
+          // A bot that pairs and then gets SIGKILLed / fuser-killed / wiped
+          // by a concurrent redeploy never reaches the exit-handler save —
+          // that is exactly how deployment 2 lost its 08:52 session and
+          // needed a re-pair. Persist the archive on first connect (and at
+          // most once a minute while flapping) so any later start restores it.
+          const lastSave = lastSessionSaveAt.get(deploymentId) ?? 0;
+          if (Date.now() - lastSave > 60_000) {
+            lastSessionSaveAt.set(deploymentId, Date.now());
+            saveSessionState(deploymentId, deployPath).catch(() => {});
+          }
           // Reset the crash budget immediately on successful WhatsApp connection.
           // The stability timer also resets after 5 min of uptime, but resetting
           // here ensures that a bot that successfully connects never exhausts its
@@ -1331,6 +1465,19 @@ for (const candidate of candidates) {
             deploymentId,
             "[BERAHOST] ⚠ Connection Replaced (error 440): another device logged in with this session. " +
             "Bot will NOT auto-restart. Generate a fresh Session ID to fix this.",
+            "warn"
+          ).catch(() => {});
+        }
+
+        // Detect cloud-bera's DB session-lease block — another process still
+        // holds this deployment's WhatsApp lease (TTL 90 s). The bot exits
+        // with code 1 right after this line; the exit handler waits past
+        // the TTL and retries instead of burning the crash budget.
+        if (lower.includes("duplicate whatsapp session blocked")) {
+          leaseBlockedIds.add(deploymentId);
+          await emitLog(
+            deploymentId,
+            "[BERAHOST] ⚠ Another instance still holds this bot's WhatsApp session lease — retrying after the 90 s lease expires instead of restarting immediately (an immediate restart would fail again).",
             "warn"
           ).catch(() => {});
         }
@@ -1485,6 +1632,12 @@ for (const candidate of candidates) {
           }, 1000);
         }
 
+        // ── Detect cloud-bera's DB session-lease block (same as stdout) ─────
+        // beraLog.err can land on either stream depending on the bot's logger.
+        if (cleanL.includes("duplicate whatsapp session blocked")) {
+          leaseBlockedIds.add(deploymentId);
+        }
+
         // ── Detect EADDRINUSE (port conflict) ─────────────────────────────
         // Should not happen with deterministic port allocation, but can still
         // occur if a zombie process from a previous server crash is holding
@@ -1586,6 +1739,68 @@ for (const candidate of candidates) {
         await startBotProcess(deploymentId, repoUrl, envVars).catch((err) => {
           logger.error({ err, deploymentId }, "Restart after EADDRINUSE failed");
         });
+        return;
+      }
+
+      // ─── DB session-lease block — wait past the 90 s TTL, don't crash-loop ─
+      // The bot exited because another process still holds its WhatsApp
+      // lease (cloud-bera BERA_DB_SESSION_LEASE). An immediate restart
+      // would fail the same way, and counting these against the 5-crash
+      // budget would park a healthy bot after a routine crash+restart.
+      // Retry once the TTL has expired; after 5 such retries the other
+      // instance is genuinely still alive, so stop and tell the owner.
+      if (leaseBlockedIds.has(deploymentId)) {
+        leaseBlockedIds.delete(deploymentId);
+        const attempts = (leaseBlockedAttempts.get(deploymentId) ?? 0) + 1;
+        leaseBlockedAttempts.set(deploymentId, attempts);
+        if (attempts > 5) {
+          leaseBlockedAttempts.delete(deploymentId);
+          releasePort(deploymentId);
+          await db
+            .update(deploymentsTable)
+            .set({ status: "crashed", pid: null, updatedAt: new Date() })
+            .where(eq(deploymentsTable.id, deploymentId))
+            .catch(() => {});
+          await emitLog(
+            deploymentId,
+            "[BERAHOST] Session lease is still held by another instance after 5 retries. Stop the other deployment (or wait for it to exit) and start this bot manually — starting it now would just take the session from the live bot and cause error 440.",
+            "error"
+          ).catch(() => {});
+          return;
+        }
+        // Lease TTL is 90 s in the bot; retry 5 s past it.
+        const leaseWaitMs = 95_000;
+        await emitLog(
+          deploymentId,
+          `[BERAHOST] ↻ Session lease still held — retrying in ${leaseWaitMs / 1000}s (attempt ${attempts}/5, lease TTL 90s)...`,
+          "info"
+        ).catch(() => {});
+        const leaseTimer = setTimeout(async () => {
+          pendingRestartTimers.delete(deploymentId);
+          if (intentionallyStopped.has(deploymentId)) {
+            logger.info({ deploymentId }, "Skipping queued lease retry — deployment was stopped");
+            return;
+          }
+          try {
+            const { botsTable } = await import("@workspace/db");
+            const [row] = await db
+              .select({ botId: deploymentsTable.botId })
+              .from(deploymentsTable)
+              .where(eq(deploymentsTable.id, deploymentId));
+            if (!row) return;
+            const [bot] = await db
+              .select({ repoUrl: botsTable.repoUrl })
+              .from(botsTable)
+              .where(eq(botsTable.id, row.botId));
+            if (!bot) return;
+            await startBotProcess(deploymentId, bot.repoUrl, envVars).catch((err) => {
+              logger.error({ err, deploymentId }, "Restart after lease block failed");
+            });
+          } catch (err) {
+            logger.error({ err, deploymentId }, "Lease retry timer: DB query failed, skip this attempt");
+          }
+        }, leaseWaitMs);
+        pendingRestartTimers.set(deploymentId, leaseTimer);
         return;
       }
 

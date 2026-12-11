@@ -8,7 +8,7 @@
     "build": "node ./build.mjs",
     "start": "node --enable-source-maps ./dist/index.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test src/lib/deploymentStatus.test.ts src/lib/rateLimit.test.ts"
+    "test": "node --test src/lib/deploymentStatus.test.ts src/lib/rateLimit.test.ts src/lib/reconnectBackoff.test.ts"
   },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
