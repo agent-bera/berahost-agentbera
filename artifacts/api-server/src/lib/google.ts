@@ -12,6 +12,8 @@ export type GoogleIdentity = {
   emailVerified: boolean;
 };
 
+import { publicBaseUrl } from "./publicUrl";
+
 function clientId() { return process.env.GOOGLE_CLIENT_ID?.trim() || ""; }
 function clientSecret() { return process.env.GOOGLE_CLIENT_SECRET?.trim() || ""; }
 
@@ -20,9 +22,7 @@ export function googleConfigured(): boolean {
 }
 
 export function googleCallbackUrl(request?: { protocol: string; get(name: string): string | undefined }): string {
-  const configured = process.env.PUBLIC_URL || process.env.FRONTEND_URL || "https://berahost-gbyspbc3.manus.space";
-  const origin = configured || (request ? `${request.protocol}://${request.get("host") || "localhost"}` : "");
-  return `${origin.replace(/\/$/, "")}/api/auth/google/callback`;
+  return `${publicBaseUrl(request)}/api/auth/google/callback`;
 }
 
 export function googleAuthorizationUrl(state: string, redirectUri: string): string {

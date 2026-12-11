@@ -4,6 +4,7 @@ import path from "path";
 import { db, agentBuildsTable, usersTable, webDeploymentsTable } from "@workspace/db";
 import { eq, desc, isNull, ne, and } from "drizzle-orm";
 import { createGithubRepositoryWithRetry, createRepositoryFile, getRepositoryFile, upsertRepositoryFile, decryptGithubToken, githubRepoUrl } from "./github";
+import { publicUrlFor } from "./publicUrl";
 import { planProject, planProjectCompact, assessPlanCoverage, generateProjectFiles, repairBackendServer, repairSyntaxWindow, syntaxErrorLine, repairFrontend, editProjectFiles, ensurePlatformWiring, ensurePlannedRoutes, GENERATED_STORE, slugify, type AgentProjectPlan } from "./agentAi";
 import { writeProjectFiles, testProject, runLiveCheck, type TestReport, type LiveCheckReport } from "./agentTest";
 import { provisionBuiltinDb } from "./agentDb";
@@ -16,11 +17,9 @@ import type { GateEvidence } from "./agentActivityEvidence";
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-const MANAGED_PUBLIC_URL = "https://berahost-gbyspbc3.manus.space";
-function publicUrlFor(slug: string) {
-  const base = (process.env.PUBLIC_URL || process.env.FRONTEND_URL || (process.env.REPLIT_DOMAINS ? `https://${process.env.REPLIT_DOMAINS.split(",")[0]}` : "") || MANAGED_PUBLIC_URL).replace(/\/$/, "");
-  return `${base}/web/${slug}`;
-}
+// Mint-time public URL for a deployment slug — see ./publicUrl: never a
+// *.run.app backend origin, defaults to the current managed host.
+export { publicUrlFor };
 
 async function setBuild(id: number, patch: Record<string, any>): Promise<void> {
   await db.update(agentBuildsTable).set({ ...patch, updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).catch(() => {});

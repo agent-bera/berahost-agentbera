@@ -4,6 +4,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireAny } from "../middlewares/requireAuth";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
 import { decryptGithubToken, withRequestOrigin } from "../lib/github";
+import { publicUrlFor } from "../lib/publicUrl";
 import { runAgentBuild, runAgentEdit, planAgentBuild, requestBuildCancel } from "../lib/agentBuild";
 import { listBuildActivity, countBuildActivity } from "../lib/agentBuildActivity";
 import { agentBuildCreateLimit } from "../lib/agentBuildLimits";
@@ -14,10 +15,8 @@ import { startWebDeployment } from "../lib/webProcess";
 import { logger } from "../lib/logger";
 
 const router = Router();
-const MANAGED_PUBLIC_URL = "https://berahost-gbyspbc3.manus.space";
 function publicUrl(slug: string) {
-  const base = (process.env.PUBLIC_URL || process.env.FRONTEND_URL || (process.env.REPLIT_DOMAINS ? `https://${process.env.REPLIT_DOMAINS.split(",")[0]}` : "") || MANAGED_PUBLIC_URL).replace(/\/$/, "");
-  return `${base}/web/${slug}`;
+  return publicUrlFor(slug);
 }
 
 // Same entitlement rule as web deployments: an active subscription, with

@@ -7,13 +7,14 @@ import { requireAny } from "../middlewares/requireAuth";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
 import { deleteWebDeployment, generateSlug, normalizeGithubUrl, startWebDeployment, stopWebDeployment } from "../lib/webProcess";
 import { decryptGithubToken, ensureWebDeploymentWebhook, getGithubRepository, githubRepoUrl, managedGithubWebhookUrl, removeWebDeploymentWebhook, withRequestOrigin } from "../lib/github";
+import { publicUrlFor } from "../lib/publicUrl";
 import { logger } from "../lib/logger";
 
 const router = Router();
-const MANAGED_PUBLIC_URL = "https://berahost-gbyspbc3.manus.space";
 function publicUrl(slug: string) {
-  const base = (process.env.PUBLIC_URL || process.env.FRONTEND_URL || (process.env.REPLIT_DOMAINS ? `https://${process.env.REPLIT_DOMAINS.split(",")[0]}` : "") || MANAGED_PUBLIC_URL).replace(/\/$/, "");
-  return `${base}/web/${slug}`;
+  // Minted on the public front door (never the *.run.app backend origin);
+  // serialize() then rebases onto the requesting host when it is public.
+  return publicUrlFor(slug);
 }
 function serialize(row: any, apiKeySafe = false, req?: { protocol: string; get(name: string): string | undefined }) {
   const { envVars, ...safeRow } = row;
