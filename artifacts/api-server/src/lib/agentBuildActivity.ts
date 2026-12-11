@@ -82,6 +82,7 @@ export function activityToEvent(row: Record<string, unknown>): { type: string; d
     generate: "file.written",
     test: "test.result",
     repair: "file.written",
+    preview: "preview",
     publish: "publish",
     deploy: "deploy",
     verify: "live",

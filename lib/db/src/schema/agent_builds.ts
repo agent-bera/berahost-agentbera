@@ -35,6 +35,13 @@ export const agentBuildsTable = pgTable("agent_builds", {
   repoUrl: text("repo_url"),
   repoFullName: varchar("repo_full_name", { length: 255 }),
   webDeploymentId: integer("web_deployment_id"),
+  // Local preview ("preview locally first"): after Gate 1 passes, the
+  // sandbox server stays alive and the user opens it before anything
+  // is published. The URL is the API proxy path for the build; the
+  // expiry bounds how long the preview server runs (30 minutes).
+  // Both are cleared when the preview ends (publish / cancel / expiry).
+  previewUrl: text("preview_url"),
+  previewExpiresAt: timestamp("preview_expires_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }),
 });

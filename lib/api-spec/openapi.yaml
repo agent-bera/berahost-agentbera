@@ -2871,7 +2871,7 @@ paths:
             type: string
       responses:
         "200":
-          description: "SSE stream of AgentBuildEvent objects (event: <type>, data: JSON). Event types: status, plan, command.started, command.finished, file.read, file.written, test.result, build.result, error, publish, deploy, live, activity."
+          description: "SSE stream of AgentBuildEvent objects (event: <type>, data: JSON). Event types: status, plan, command.started, command.finished, file.read, file.written, test.result, build.result, error, preview, publish, deploy, live, activity."
           content:
             text/event-stream:
               schema:
@@ -2913,6 +2913,66 @@ paths:
           description: Build not found or not owned
         "409":
           description: GitHub is not connected
+  /agent-bera/builds/{id}/publish:
+    post:
+      operationId: publishAgentBuildPreview
+      tags: [agent-bera]
+      summary: "Publish a build waiting at its local preview — the user opened the preview and approves GitHub publish + deploy."
+      description: "Only valid while status is awaiting_preview with a live preview server. Resumes the paused pipeline at the publish step and stops the preview server. If the preview already expired, returns 409 — retry the build to preview again."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "202":
+          description: Preview approved — publishing now
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Build is not waiting at its local preview
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+        "409":
+          description: Preview expired, or GitHub is not connected
+  /agent-bera/builds/{id}/preview:
+    get:
+      operationId: proxyAgentBuildPreview
+      tags: [agent-bera]
+      summary: "Open a build's running local preview (proxied sandbox server)."
+      description: "Proxies the build's still-running sandbox server through the API — the sandbox port itself is never exposed. Only the build's owner, only while status is awaiting_preview and the preview server is alive; otherwise 404. The preview runs the generated code with a scrubbed environment (no platform secrets)."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Preview content (the app's own HTML / API responses)
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "404":
+          description: Build not found, or no local preview is running for it
+        "502":
+          description: The preview server stopped responding
   /agent-bera/builds/{id}/cancel:
     post:
       operationId: cancelAgentBuild
@@ -4004,8 +4064,8 @@ components:
           type: ["string", "null"]
         status:
           type: string
-          enum: [awaiting_confirm, planning, generating, testing, publishing, deploying, verifying, live, failed, cancelling, cancelled]
-          description: "awaiting_confirm = planned, waiting for POST confirm; cancelling = cancel requested, stopping at the next safe stage."
+          enum: [awaiting_confirm, planning, generating, testing, awaiting_preview, publishing, deploying, verifying, live, failed, cancelling, cancelled]
+          description: "awaiting_confirm = planned, waiting for POST confirm; awaiting_preview = tests passed, local preview running, waiting for POST publish; cancelling = cancel requested, stopping at the next safe stage."
         error:
           type: ["string", "null"]
         plan:
@@ -4053,6 +4113,13 @@ components:
           type: ["string", "null"]
         publicUrl:
           type: ["string", "null"]
+        previewUrl:
+          type: ["string", "null"]
+          description: "Local preview URL (API proxy path) — set only while status is awaiting_preview. The sandbox server behind it is killed on publish, cancel, or expiry (30 minutes)."
+        previewExpiresAt:
+          type: ["string", "null"]
+          format: date-time
+          description: "When the local preview server stops if nobody publishes or cancels first."
         activityCount:
           type: integer
           description: "Present on task detail — how many structured activity rows this build has."

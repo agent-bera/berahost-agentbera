@@ -4,7 +4,8 @@ import path from "path";
 import { db, agentBuildsTable, usersTable, webDeploymentsTable } from "@workspace/db";
 import { eq, desc, isNull, ne, and } from "drizzle-orm";
 import { createGithubRepositoryWithRetry, createRepositoryFile, getRepositoryFile, upsertRepositoryFile, decryptGithubToken, githubRepoUrl } from "./github";
-import { publicUrlFor } from "./publicUrl";
+import { publicUrlFor, publicBaseUrl } from "./publicUrl";
+import { startPreview, stopPreview, getPreview, waitPreviewDecision, previewPath, type PreviewDecision } from "./agentPreview";
 import { planProject, planProjectCompact, assessPlanCoverage, generateProjectFiles, repairBackendServer, repairSyntaxWindow, syntaxErrorLine, repairFrontend, editProjectFiles, ensurePlatformWiring, ensurePlannedRoutes, GENERATED_STORE, slugify, type AgentProjectPlan } from "./agentAi";
 import { writeProjectFiles, testProject, runLiveCheck, type TestReport, type LiveCheckReport } from "./agentTest";
 import { provisionBuiltinDb } from "./agentDb";
@@ -440,6 +441,38 @@ export async function runAgentBuild(buildId: number, opts?: { reusePlan?: boolea
       throw new Error(`The build failed its pre-publish endpoint tests (${failed}), so nothing was published.${wiring ? ` Frontend wiring: ${wiring.detail}` : ""} The failing checks are listed on the build.`);
     }
 
+    // 3b. Preview locally first — the gate passed, so the app works in
+    // the sandbox. Keep that sandbox server alive and let the user open
+    // it before anything is published to GitHub or deployed. The
+    // pipeline pauses here at "awaiting_preview" until the user
+    // publishes (POST /builds/:id/publish), cancels, or the preview
+    // expires (30 minutes). A build cancelled during testing never
+    // reaches this point, and nothing below runs before the decision.
+    throwIfCancelled(buildId);
+    await setBuild(buildId, { status: "awaiting_preview" });
+    const preview = await startPreview(buildId, build.userId, tmpDir, envVars);
+    const previewUrl = `${publicBaseUrl()}${previewPath(buildId)}`;
+    await setBuild(buildId, { previewUrl, previewExpiresAt: preview.expiresAt });
+    await note(`Preview ready — open ${previewUrl} to try the app running locally. It stays up for 30 minutes; publish from the preview card when you are happy with it, or cancel to stop. Nothing has been published to GitHub yet.`);
+    await recordBuildActivity(buildId, build.userId, {
+      kind: "preview",
+      label: `Preview ready at ${previewUrl}`,
+      detail: `The app passed its endpoint tests and is running in a local preview (expires ${preview.expiresAt.toISOString()}). Publish from the preview card to send it to GitHub, or cancel — nothing is published before you decide.`,
+      ok: true,
+    }, envVars);
+    publishBuildEvent(buildId, { type: "preview", data: { previewUrl, previewExpiresAt: preview.expiresAt.toISOString() } });
+    const decision: PreviewDecision = await waitPreviewDecision(buildId);
+    // The preview server's job is done either way — publish reads the
+    // generated files from memory, not from the preview process.
+    stopPreview(buildId);
+    await setBuild(buildId, { previewUrl: null, previewExpiresAt: null });
+    if (decision === "cancel") {
+      throw new BuildCancelledError();
+    }
+    if (decision === "expired") {
+      throw new Error("The local preview expired after 30 minutes without approval, so nothing was published. Retry the build to preview it again.");
+    }
+
     // 4. Publish to a fresh repo under the user's GitHub account. The
     // helper logs every failed creation attempt to the build log with
     // GitHub's real status + message and retries 422s (name taken) with
@@ -529,7 +562,10 @@ export async function runAgentBuild(buildId: number, opts?: { reusePlan?: boolea
     // the deployment runs.
   } catch (e: any) {
     const cancelled = e instanceof BuildCancelledError;
-    await setBuild(buildId, { status: cancelled ? "cancelled" : "failed", error: String(e?.message || e) });
+    // A failure while a preview is waiting (or starting) must not leave
+    // a live preview server or a stale preview link on the row.
+    stopPreview(buildId);
+    await setBuild(buildId, { status: cancelled ? "cancelled" : "failed", error: String(e?.message || e), previewUrl: null, previewExpiresAt: null });
     await recordBuildActivity(buildId, build.userId, {
       kind: "error",
       label: cancelled ? "Build cancelled" : "Build failed",
@@ -539,7 +575,10 @@ export async function runAgentBuild(buildId: number, opts?: { reusePlan?: boolea
     if (!cancelled) logger.error({ err: e, buildId }, "Agent Bera build failed");
   } finally {
     clearBuildCancel(buildId);
-    if (tmpDir) await fs.rm(buildWorkspaceRoot(build.userId, buildId), { recursive: true, force: true }).catch(() => {});
+    // Never delete the workspace while a preview server is still
+    // running from it — the preview pause above owns the directory
+    // until publish / cancel / expiry stops the server.
+    if (tmpDir && !getPreview(buildId)) await fs.rm(buildWorkspaceRoot(build.userId, buildId), { recursive: true, force: true }).catch(() => {});
   }
 }
 

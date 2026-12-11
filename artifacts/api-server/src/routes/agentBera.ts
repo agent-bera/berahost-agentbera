@@ -1,3 +1,4 @@
+import http from "http";
 import { Router } from "express";
 import { db, agentBuildsTable, usersTable, webDeploymentsTable } from "@workspace/db";
 import { and, desc, eq, inArray } from "drizzle-orm";
@@ -5,6 +6,7 @@ import { requireAny } from "../middlewares/requireAuth";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
 import { decryptGithubToken, withRequestOrigin } from "../lib/github";
 import { publicUrlFor } from "../lib/publicUrl";
+import { getPreview, resolvePreviewDecision } from "../lib/agentPreview";
 import { runAgentBuild, runAgentEdit, planAgentBuild, requestBuildCancel } from "../lib/agentBuild";
 import { listBuildActivity, countBuildActivity } from "../lib/agentBuildActivity";
 import { agentBuildCreateLimit } from "../lib/agentBuildLimits";
@@ -63,6 +65,12 @@ function serialize(build: any, deployment?: { slug: string; status: string } | n
     repoUrl: build.repoUrl,
     repoFullName: build.repoFullName,
     webDeploymentId: build.webDeploymentId,
+    // Local preview (null unless the build is waiting at
+    // "awaiting_preview" with a live sandbox server). The URL is the
+    // API proxy path — never the sandbox port itself — rebased onto
+    // the requesting host like every other public link.
+    previewUrl: (build as any).previewUrl ? withRequestOrigin((build as any).previewUrl, req) : null,
+    previewExpiresAt: (build as any).previewExpiresAt?.toISOString?.() ?? (build as any).previewExpiresAt ?? null,
     deploymentStatus: deployment?.status ?? null,
     publicUrl: deployment ? withRequestOrigin(publicUrl(deployment.slug), req) : null,
     createdAt: build.createdAt?.toISOString?.() ?? build.createdAt,
@@ -268,6 +276,69 @@ router.post("/agent-bera/builds/:id/confirm", requireAny("write"), async (req, r
   res.status(202).json(serialize(updated, null, req));
 });
 
+// Publish a build that is waiting at its local preview: the user has
+// opened the preview, is happy with it, and approves sending it to
+// GitHub + deploying it. The waiting pipeline resumes at the publish
+// step; the preview server is stopped as it resumes. A build whose
+// preview already expired reports 409 — retry it to preview again.
+router.post("/agent-bera/builds/:id/publish", requireAny("write"), async (req, res): Promise<void> => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+  if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+  if (build.status !== "awaiting_preview") { res.status(400).json({ error: `Only a build waiting at its local preview can be published (this one is "${build.status}").` }); return; }
+  if (!getPreview(id)) { res.status(409).json({ error: "The local preview has expired — nothing was published. Retry the build to preview it again." }); return; }
+  const entitlement = await activeUser(user.id);
+  if (!entitlement) { res.status(402).json({ error: "An active monthly subscription is required before Agent Bera can publish." }); return; }
+  const token = decryptGithubToken(entitlement.user.githubAccessTokenEncrypted);
+  if (!token) { res.status(409).json({ error: "Connect GitHub first — Agent Bera publishes the site it builds to your GitHub account.", code: "GITHUB_NOT_CONNECTED" }); return; }
+  resolvePreviewDecision(id, "publish");
+  const [updated] = await db.select().from(agentBuildsTable).where(eq(agentBuildsTable.id, id));
+  res.status(202).json(serialize(updated, null, req));
+});
+
+// Local preview proxy: GET /agent-bera/builds/:id/preview[/...] serves
+// the build's still-running sandbox server through the API, so the user
+// opens the app in their browser without ever learning (or reaching)
+// the sandbox port. Only the build's owner, only while the preview is
+// live — after publish / cancel / expiry this is a 404. The sandbox
+// runs generated code with a scrubbed environment, and the proxy only
+// ever dials the registered localhost port for this build (never a
+// user-supplied host), so it cannot be used as an open proxy.
+router.use("/agent-bera/builds/:id/preview", sseApiKeyFallback, requireAny("read"), (req, res): void => {
+  const user = (req as any).user;
+  const id = Number(req.params.id);
+  void (async () => {
+    const [build] = await db.select().from(agentBuildsTable).where(and(eq(agentBuildsTable.id, id), eq(agentBuildsTable.userId, user.id)));
+    if (!build) { res.status(404).json({ error: "Build not found." }); return; }
+    const preview = getPreview(id);
+    if (!preview) { res.status(404).json({ error: "No local preview is running for this build — it may have expired, or the build already moved on to publishing." }); return; }
+    const subpath = (req.url && req.url !== "" ? req.url : "/").split("?")[0] || "/";
+    const query = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v !== "string") continue;
+      const lk = k.toLowerCase();
+      if (["host", "connection", "content-length"].includes(lk)) continue;
+      headers[lk] = v;
+    }
+    const upstream = http.request(
+      { host: "127.0.0.1", port: preview.port, path: subpath + query, method: req.method, headers },
+      (upRes) => {
+        res.writeHead(upRes.statusCode ?? 502, upRes.headers as Record<string, string>);
+        upRes.pipe(res);
+      },
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) res.status(502).json({ error: "The preview server stopped responding." });
+      else res.end();
+    });
+    req.pipe(upstream);
+  })().catch(() => {
+    if (!res.headersSent) res.status(500).json({ error: "Could not load the preview." });
+  });
+});
+
 // Cancel a build. Awaiting confirmation: finalised at once — nothing was
 // ever built, published or deployed. In flight: the pipeline is flagged
 // and stops at its next stage boundary (before the next side effect),
@@ -280,6 +351,18 @@ router.post("/agent-bera/builds/:id/cancel", requireAny("write"), async (req, re
   if (!build) { res.status(404).json({ error: "Build not found." }); return; }
   if (build.status === "awaiting_confirm") {
     const [updated] = await db.update(agentBuildsTable).set({ status: "cancelled", error: "Cancelled before confirmation — nothing was built, published or deployed.", updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).returning();
+    res.json(serialize(updated, null, req));
+    return;
+  }
+  if (build.status === "awaiting_preview") {
+    // The pipeline is parked waiting on the preview decision — resolve
+    // it as cancelled so it stops (and kills the preview server)
+    // instead of waiting out the 30-minute TTL. Finalised directly
+    // (not "cancelling"): if the platform restarted since the preview
+    // started, no pipeline is waiting to finalise it, and the build
+    // must not be left stuck — cancel then retry is the recovery path.
+    resolvePreviewDecision(id, "cancel");
+    const [updated] = await db.update(agentBuildsTable).set({ status: "cancelled", error: "Cancelled at the local preview — nothing was published or deployed.", previewUrl: null, previewExpiresAt: null, updatedAt: new Date() }).where(eq(agentBuildsTable.id, id)).returning();
     res.json(serialize(updated, null, req));
     return;
   }

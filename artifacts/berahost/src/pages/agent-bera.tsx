@@ -27,6 +27,8 @@ type AgentBuild = {
   liveCheck?: { ok: boolean; url: string; title?: string; checks: CheckResult[]; browser: { available: boolean; ok?: boolean; detail: string; screenshot?: string; flow?: { attempted: boolean; ok: boolean; detail: string }; vision?: { ok: boolean | null; issues: string[]; detail: string } } } | null;
   repoUrl?: string | null;
   publicUrl?: string | null;
+  previewUrl?: string | null;
+  previewExpiresAt?: string | null;
   deploymentStatus?: string | null;
   webDeploymentId?: number | null;
   buildLog?: string | null;
@@ -50,8 +52,8 @@ type BuildActivity = {
   createdAt?: string | null;
 };
 
-const STAGES = ["planning", "generating", "testing", "publishing", "deploying", "verifying", "live"] as const;
-const STAGE_LABELS: Record<string, string> = { planning: "Plan", generating: "Build", testing: "Test APIs", publishing: "Publish", deploying: "Deploy", verifying: "Live check", live: "Live" };
+const STAGES = ["planning", "generating", "testing", "awaiting_preview", "publishing", "deploying", "verifying", "live"] as const;
+const STAGE_LABELS: Record<string, string> = { planning: "Plan", generating: "Build", testing: "Test APIs", awaiting_preview: "Preview", publishing: "Publish", deploying: "Deploy", verifying: "Live check", live: "Live" };
 
 // Statuses in which a build is still working (the elapsed clock ticks,
 // the face broadcasts "working", and Cancel is offered). Everything else
@@ -79,6 +81,7 @@ function stageLabel(status: string) {
     case "live": return "Live";
     case "failed": return "Failed";
     case "awaiting_confirm": return "Plan ready — waiting for your confirmation before anything is built or published.";
+    case "awaiting_preview": return "Preview ready — open it, try the app, then publish or cancel. Nothing is published yet.";
     case "cancelling": return "Cancelling — stopping at the next safe point…";
     case "cancelled": return "Cancelled";
     default: return status;
@@ -377,19 +380,21 @@ function ActivityTimeline({ build }: { build: AgentBuild }) {
 function ConfirmBuildCard({ build, onDone }: { build: AgentBuild; onDone: () => void }) {
   const { toast } = useToast();
   const [busy, setBusy] = useState("");
-  const act = async (kind: "confirm" | "cancel") => {
+  const act = async (kind: "confirm" | "cancel" | "publish") => {
     setBusy(kind);
     try {
       await apiFetch(`/api/agent-bera/builds/${build.id}/${kind}`, { method: "POST" });
       toast({
-        title: kind === "confirm" ? "Build confirmed" : "Build cancelled",
+        title: kind === "confirm" ? "Build confirmed" : kind === "publish" ? "Publishing" : "Build cancelled",
         description: kind === "confirm"
           ? "Agent Bera is now generating, testing, publishing and deploying your app — watch the activity below."
-          : "Nothing was built, published or deployed.",
+          : kind === "publish"
+            ? "Publishing the previewed app to your GitHub and deploying it — watch the activity below."
+            : "Nothing was built, published or deployed.",
       });
       onDone();
     } catch (err: any) {
-      toast({ title: kind === "confirm" ? "Could not confirm" : "Could not cancel", description: err?.error || "Try again.", variant: "destructive" });
+      toast({ title: kind === "confirm" ? "Could not confirm" : kind === "publish" ? "Could not publish" : "Could not cancel", description: err?.error || "Try again.", variant: "destructive" });
     } finally { setBusy(""); }
   };
   if (build.status === "awaiting_confirm") {
@@ -409,6 +414,36 @@ function ConfirmBuildCard({ build, onDone }: { build: AgentBuild; onDone: () => 
           <Button size="sm" onClick={() => act("confirm")} disabled={busy !== ""}>
             {busy === "confirm" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
             Confirm &amp; build
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => act("cancel")} disabled={busy !== ""}>
+            {busy === "cancel" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+            Cancel
+          </Button>
+        </div>
+      </div>
+    );
+  }
+  if (build.status === "awaiting_preview") {
+    return (
+      <div className="space-y-2 rounded-lg border border-primary/40 bg-primary/5 px-3 py-3">
+        <p className="text-sm font-medium">Preview ready — try it before it goes live</p>
+        <p className="text-xs text-muted-foreground">
+          The app passed its endpoint tests and is running in a local preview — this is the real app, not a screenshot.
+          {build.previewExpiresAt ? ` The preview stays up until ${new Date(build.previewExpiresAt).toLocaleTimeString()}.` : ""}
+        </p>
+        <p className="text-xs text-muted-foreground">Nothing is published to GitHub or deployed yet. Open the preview, click through it, then publish if you are happy — or cancel and nothing ships.</p>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {build.previewUrl && (
+            <a href={build.previewUrl} target="_blank" rel="noreferrer">
+              <Button size="sm" variant="outline">
+                <ExternalLink className="mr-2 h-4 w-4" />
+                Open preview
+              </Button>
+            </a>
+          )}
+          <Button size="sm" onClick={() => act("publish")} disabled={busy !== ""}>
+            {busy === "publish" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+            Publish &amp; deploy
           </Button>
           <Button size="sm" variant="outline" onClick={() => act("cancel")} disabled={busy !== ""}>
             {busy === "cancel" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
@@ -448,6 +483,7 @@ function StageTimeline({ build }: { build: AgentBuild }) {
       const passed = build.testResults.results.filter((r) => r.ok).length;
       return `${passed}/${build.testResults.results.length} endpoint tests passed`;
     }
+    if (s === "awaiting_preview" && build.previewUrl) return `Local preview: ${build.previewUrl.replace(/^https?:\/\//, "")}`;
     if (s === "publishing" && build.repoUrl) return build.repoUrl.replace(/^https?:\/\//, "");
     if (s === "deploying" && build.deploymentStatus) return `Deployment ${build.deploymentStatus}`;
     if (s === "verifying" && build.liveCheck) return build.liveCheck.ok ? "Live check passed" : "Live check found problems";
@@ -992,7 +1028,7 @@ export default function AgentBeraPage() {
     if (!streamBuildId) return;
     const es = new EventSource(`/api/agent-bera/builds/${streamBuildId}/events`);
     const refresh = () => load();
-    for (const type of ["status", "plan", "command.finished", "file.written", "test.result", "build.result", "error", "publish", "deploy", "live", "activity"]) {
+    for (const type of ["status", "plan", "command.finished", "file.written", "test.result", "build.result", "error", "preview", "publish", "deploy", "live", "activity"]) {
       es.addEventListener(type, refresh);
     }
     return () => es.close();
