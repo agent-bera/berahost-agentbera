@@ -28,6 +28,8 @@ tags:
     description: Support tickets
   - name: apikeys
     description: API key management
+  - name: agent-bera
+    description: Agent Bera builds — plan, confirm, stream live activity, publish to GitHub, deploy on BERAHOST
   - name: customer-api
     description: Customer-owned operations available to API keys
   - name: notifications
@@ -2727,6 +2729,361 @@ paths:
           description: Successful response
         "401":
           description: Missing, invalid, expired, or revoked API key
+  /agent-bera/builds:
+    get:
+      operationId: listAgentBuilds
+      tags: [agent-bera]
+      summary: "List the caller's Agent Bera builds (tasks), newest first."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/AgentBuild"
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+    post:
+      operationId: createAgentBuild
+      tags: [agent-bera]
+      summary: "Create an Agent Bera build. Plans only by default (status awaiting_confirm); pass confirm=true to run the full pipeline immediately."
+      description: "Requires an active subscription and a connected GitHub account. Rate-limited to 10 builds per user per hour (429 with Retry-After). Awaiting-confirmation builds reserve a plan web-app slot. Without confirm=true the build only plans — nothing is generated, tested, published or deployed until POST /agent-bera/builds/{id}/confirm."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentBuildCreateBody"
+      responses:
+        "202":
+          description: Build created (planning, or awaiting confirmation)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "403":
+          description: Plan web-app allowance reached
+        "409":
+          description: GitHub is not connected
+        "429":
+          description: Too many builds — retry after the Retry-After delay
+  /agent-bera/builds/{id}:
+    get:
+      operationId: getAgentBuild
+      tags: [agent-bera]
+      summary: "Get one Agent Bera build (task detail) with its activity count."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "404":
+          description: Build not found or not owned
+  /agent-bera/builds/{id}/activity:
+    get:
+      operationId: getAgentBuildActivity
+      tags: [agent-bera]
+      summary: "Activity log: the build's structured evidence rows (command + exit code + duration + files touched), oldest first."
+      description: "The durable record behind the live stream — a restart clears the stream buffer, this log does not. Only env-var names ever appear; values are redacted at write time."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BuildActivityList"
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "404":
+          description: Build not found or not owned
+  /agent-bera/builds/{id}/events:
+    get:
+      operationId: streamAgentBuildEvents
+      tags: [agent-bera]
+      summary: "Live event stream (SSE) for a build: plan, command finished, file written, test results, publish, deploy, live URL."
+      description: "text/event-stream. Events carry a per-build numeric id; pass ?lastEventId=<id> (or the Last-Event-ID header, sent automatically by EventSource on reconnect) to replay buffered events after that id before live ones stream. A heartbeat comment is sent every 15s. Auth: session cookie, x-api-key / Authorization: Bearer header, or ?apiKey= (query form exists only because EventSource cannot set headers — prefer the header)."
+      x-api-key-accessible: true
+      x-api-key-scope: read
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: lastEventId
+          in: query
+          required: false
+          description: "Replay buffered events with an id greater than this one, then stream live."
+          schema:
+            type: integer
+        - name: apiKey
+          in: query
+          required: false
+          description: "API key, SSE-only (EventSource cannot set headers). Prefer the x-api-key header."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "SSE stream of AgentBuildEvent objects (event: <type>, data: JSON). Event types: status, plan, command.started, command.finished, file.read, file.written, test.result, build.result, error, publish, deploy, live, activity."
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/AgentBuildEvent"
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "404":
+          description: Build not found or not owned
+  /agent-bera/builds/{id}/confirm:
+    post:
+      operationId: confirmAgentBuild
+      tags: [agent-bera]
+      summary: "Confirm a planned build and run the full pipeline on the confirmed plan."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "202":
+          description: Build confirmed and running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Only a build waiting for confirmation can be confirmed
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+        "409":
+          description: GitHub is not connected
+  /agent-bera/builds/{id}/cancel:
+    post:
+      operationId: cancelAgentBuild
+      tags: [agent-bera]
+      summary: "Cancel a build — at once while awaiting confirmation, at the next safe stage boundary while running."
+      description: "An in-flight build reports cancelling until the pipeline stops (before its next publish/deploy step) and finalises as cancelled. Live or finished builds cannot be cancelled."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Build cancelled (or cancelling)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: A build in this state cannot be cancelled
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "404":
+          description: Build not found or not owned
+  /agent-bera/builds/{id}/retry:
+    post:
+      operationId: retryAgentBuild
+      tags: [agent-bera]
+      summary: "Retry a failed or cancelled build that never published, on the same build row."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "202":
+          description: Build retried (a confirmed plan is reused when one exists)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Only a failed or cancelled build can be retried; a published build uses Edit/Redeploy
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+  /agent-bera/builds/{id}/edit:
+    post:
+      operationId: editAgentBuild
+      tags: [agent-bera]
+      summary: "Edit a live app in place (same repo, same deployment), gated by the same endpoint tests."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AgentBuildEditBody"
+      responses:
+        "202":
+          description: Edit started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+        "409":
+          description: This app is not live yet, or GitHub is not connected
+  /agent-bera/builds/{id}/env:
+    patch:
+      operationId: updateAgentBuildEnv
+      tags: [agent-bera]
+      summary: "Replace a live app's environment variables (names only in responses) and restart it."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBuildEnvBody"
+      responses:
+        "200":
+          description: Variables replaced, deployment restarting
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: Invalid request
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+        "409":
+          description: This app has no deployment yet
+  /agent-bera/builds/{id}/redeploy:
+    post:
+      operationId: redeployAgentBuild
+      tags: [agent-bera]
+      summary: "Redeploy a published app from its repository as it stands now (fresh clone + install + restart, no new repo)."
+      x-api-key-accessible: true
+      x-api-key-scope: write
+      security:
+        - ApiKey: []
+        - BearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Redeploy started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentBuild"
+        "400":
+          description: This build has no deployment yet
+        "401":
+          description: Missing, invalid, expired, or revoked API key
+        "402":
+          description: An active monthly subscription is required
+        "404":
+          description: Build not found or not owned
+
   /github/repos/branches:
     get:
       operationId: listGithubBranches
@@ -3634,3 +3991,232 @@ components:
         - deploymentId
         - newSessionId
         - reason
+
+    AgentBuild:
+      type: object
+      description: "One Agent Bera build (task): the prompt, the plan, the test/live evidence, and the real elapsed worked-for time."
+      properties:
+        id:
+          type: integer
+        prompt:
+          type: string
+        name:
+          type: ["string", "null"]
+        status:
+          type: string
+          enum: [awaiting_confirm, planning, generating, testing, publishing, deploying, verifying, live, failed, cancelling, cancelled]
+          description: "awaiting_confirm = planned, waiting for POST confirm; cancelling = cancel requested, stopping at the next safe stage."
+        error:
+          type: ["string", "null"]
+        plan:
+          type: ["object", "null"]
+          properties:
+            appName:
+              type: string
+            summary:
+              type: string
+            resources:
+              type: array
+              items:
+                type: object
+            endpoints:
+              type: array
+              items:
+                type: object
+        envVarKeys:
+          type: array
+          items:
+            type: string
+          description: "Variable NAMES only — values are secrets and never returned."
+        testResults:
+          type: ["object", "null"]
+          description: "Pre-publish endpoint test report (ok + per-check results)."
+        liveCheck:
+          type: ["object", "null"]
+          description: "Post-deploy live check (HTTP + API + real-browser render, interaction flow and vision verdict)."
+        buildLog:
+          type: ["string", "null"]
+        parentId:
+          type: ["integer", "null"]
+          description: "Set on edit builds — the build they modify."
+        builtinDb:
+          type: boolean
+        apiUrl:
+          type: ["string", "null"]
+        repoUrl:
+          type: ["string", "null"]
+        repoFullName:
+          type: ["string", "null"]
+        webDeploymentId:
+          type: ["integer", "null"]
+        deploymentStatus:
+          type: ["string", "null"]
+        publicUrl:
+          type: ["string", "null"]
+        activityCount:
+          type: integer
+          description: "Present on task detail — how many structured activity rows this build has."
+        createdAt:
+          type: ["string", "null"]
+          format: date-time
+        updatedAt:
+          type: ["string", "null"]
+          format: date-time
+        elapsedMs:
+          type: ["integer", "null"]
+          description: "Real elapsed worked-for time in ms (createdAt → updatedAt when finished, createdAt → now while running)."
+      required:
+        - id
+        - prompt
+        - status
+
+    AgentBuildCreateBody:
+      type: object
+      properties:
+        prompt:
+          type: string
+          minLength: 8
+          maxLength: 2000
+        confirm:
+          type: boolean
+          description: "true = run the full pipeline immediately. Omitted/false = plan only; the build waits at awaiting_confirm until POST confirm."
+        envVars:
+          type: object
+          additionalProperties:
+            type: string
+          description: "At most 30 KEY: value pairs; values are write-only and never returned."
+        useBuiltinDb:
+          type: boolean
+          description: "Provision an isolated platform database instead of passing DATABASE_URL."
+        apiUrl:
+          type: string
+          description: "Optional external API the app is built against (explored before planning)."
+      required:
+        - prompt
+
+    AgentBuildEditBody:
+      type: object
+      properties:
+        instruction:
+          type: string
+          minLength: 3
+          maxLength: 1000
+      required:
+        - instruction
+
+    UpdateBuildEnvBody:
+      type: object
+      properties:
+        envVars:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - envVars
+
+    CommandEvidence:
+      type: object
+      description: "One real shell command the agent ran, with its outcome."
+      properties:
+        command:
+          type: string
+        exitCode:
+          type: ["integer", "null"]
+        durationMs:
+          type: integer
+        timedOut:
+          type: boolean
+      required:
+        - command
+        - exitCode
+        - durationMs
+
+    BuildActivity:
+      type: object
+      description: "One structured evidence row for a build step. Commands, details and outputs are secret-redacted at write time."
+      properties:
+        id:
+          type: integer
+        buildId:
+          type: integer
+        seq:
+          type: integer
+        kind:
+          type: string
+          enum: [plan, generate, test, repair, publish, deploy, verify, error, note]
+        label:
+          type: string
+        detail:
+          type: ["string", "null"]
+        command:
+          type: ["string", "null"]
+          description: "The step's own command, when the step ran one."
+        exitCode:
+          type: ["integer", "null"]
+        durationMs:
+          type: ["integer", "null"]
+        files:
+          type: array
+          items:
+            type: string
+          description: "Files the step read or wrote."
+        commands:
+          type: array
+          items:
+            $ref: "#/components/schemas/CommandEvidence"
+          description: "Every shell command the step ran (test gates), each with exit code and duration."
+        ok:
+          type: ["boolean", "null"]
+        createdAt:
+          type: ["string", "null"]
+          format: date-time
+      required:
+        - id
+        - buildId
+        - seq
+        - kind
+        - label
+
+    BuildActivityList:
+      type: object
+      properties:
+        buildId:
+          type: integer
+        status:
+          type: string
+        elapsedMs:
+          type: integer
+          description: "Real elapsed worked-for time in ms."
+        activities:
+          type: array
+          items:
+            $ref: "#/components/schemas/BuildActivity"
+      required:
+        - buildId
+        - status
+        - elapsedMs
+        - activities
+
+    AgentBuildEvent:
+      type: object
+      description: "One SSE event on GET /agent-bera/builds/{id}/events. The wire form is `id: <n>`, `event: <type>`, `data: <this object as JSON>`."
+      properties:
+        id:
+          type: integer
+          description: "Per-build sequence number — pass as lastEventId to resume after a reconnect."
+        buildId:
+          type: integer
+        type:
+          type: string
+          enum: [status, plan, command.started, command.finished, file.read, file.written, test.result, build.result, error, publish, deploy, live, activity]
+        at:
+          type: string
+          format: date-time
+        data:
+          type: object
+          description: "Event payload. status: {status}; command.finished: {command, exitCode, durationMs, timedOut}; test.result / file.written / publish / deploy / live: the activity row (see BuildActivity); plan: the activity row for the plan step; error: the activity row for the failure."
+      required:
+        - id
+        - buildId
+        - type
+        - data

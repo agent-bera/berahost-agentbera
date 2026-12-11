@@ -19,6 +19,8 @@ import fs from "fs/promises";
 import path from "path";
 import { undeclaredSeedNames } from "./agentAi";
 import type { AgentEndpointTest, AgentProjectPlan } from "./agentAi";
+import type { CommandEvidence, GateEvidence } from "./agentActivityEvidence";
+import { visionViaFreeLadder } from "./agentProviders";
 
 export type CheckResult = { name: string; ok: boolean; detail: string; status?: number };
 export type TestReport = { ok: boolean; results: CheckResult[]; log: string; testedAt: string };
@@ -39,16 +41,47 @@ export type LiveCheckReport = {
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const tail = (s: string, n = 4000) => (s.length > n ? s.slice(s.length - n) : s);
 
-function runCmd(cmd: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; output: string }> {
+
+// The sandbox child's environment: MINIMAL by construction. The old
+// code spread the whole platform process.env into every test command
+// and the booted app server — platform secrets (DATABASE_URL, session
+// secrets, API keys) were visible to generated code under test. Now
+// the child sees only PATH/HOME/TMPDIR plus the app's own env vars
+// (passed in as `env`, names only in logs) and the few values the gate
+// itself sets (PORT, NODE_ENV). Generated code can never read a
+// platform secret from its environment, because it is not there.
+function scrubbedChildEnv(cwd: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: cwd,
+    TMPDIR: cwd,
+    LANG: "C.UTF-8",
+    TERM: "dumb",
+    ...extra,
+  };
+}
+
+const MAX_EVIDENCE_COMMANDS = 50;
+
+function recordCommand(evidence: GateEvidence | undefined, cmd: CommandEvidence): void {
+  if (!evidence) return;
+  if (evidence.commands.length < MAX_EVIDENCE_COMMANDS) evidence.commands.push(cmd);
+  try { evidence.onCommand?.(cmd); } catch { /* streaming is best-effort */ }
+}
+
+function runCmd(cmd: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = {}, evidence?: GateEvidence): Promise<{ code: number | null; output: string }> {
+  const started = Date.now();
+  const commandText = [cmd, ...args].join(" ");
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { cwd, env: scrubbedChildEnv(cwd, env), stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
+    let timedOut = false;
     const onData = (d: Buffer) => { output = (output + d.toString()).slice(-200000); };
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
-    const timer = setTimeout(() => { child.kill("SIGKILL"); }, timeoutMs);
-    child.on("error", (err) => { clearTimeout(timer); resolve({ code: null, output: output + String(err) }); });
-    child.on("close", (code) => { clearTimeout(timer); resolve({ code, output }); });
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    child.on("error", (err) => { clearTimeout(timer); recordCommand(evidence, { command: commandText, exitCode: null, durationMs: Date.now() - started, timedOut }); resolve({ code: null, output: output + String(err) }); });
+    child.on("close", (code) => { clearTimeout(timer); recordCommand(evidence, { command: commandText, exitCode: code, durationMs: Date.now() - started, timedOut }); resolve({ code, output }); });
   });
 }
 
@@ -60,11 +93,11 @@ export async function writeProjectFiles(dir: string, files: Record<string, strin
   }
 }
 
-async function syntaxChecks(dir: string, files: Record<string, string>): Promise<CheckResult[]> {
+async function syntaxChecks(dir: string, files: Record<string, string>, evidence?: GateEvidence): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
   for (const rel of Object.keys(files)) {
     if (rel.endsWith(".js")) {
-      const r = await runCmd(process.execPath, ["--check", path.join(dir, rel)], dir, 30000);
+      const r = await runCmd(process.execPath, ["--check", path.join(dir, rel)], dir, 30000, {}, evidence);
       results.push({ name: `Syntax: ${rel}`, ok: r.code === 0, detail: r.code === 0 ? "node --check passed" : tail(r.output, 500) });
     }
     if (rel.endsWith(".json")) {
@@ -106,7 +139,7 @@ async function syntaxChecks(dir: string, files: Record<string, string>): Promise
 // live: the `debug` package half-installed, so express died with
 // MODULE_NOT_FOUND only at boot). Loading each package once here turns
 // that into a precise, repairable failure instead of a dead server.
-async function smokeLoadDeps(dir: string): Promise<{ ok: boolean; detail: string }> {
+async function smokeLoadDeps(dir: string, evidence?: GateEvidence): Promise<{ ok: boolean; detail: string }> {
   let deps: string[] = [];
   try {
     const pkg = JSON.parse(await fs.readFile(path.join(dir, "package.json"), "utf8"));
@@ -122,7 +155,7 @@ async function smokeLoadDeps(dir: string): Promise<{ ok: boolean; detail: string
     "for (const d of process.argv.slice(2)) { try { req(d); } catch (e) { bad.push(d + ': ' + String((e && e.message) || e)); } }",
     "if (bad.length) { console.error(bad.join(' | ')); process.exit(1); }"
   ].join("\n");
-  const r = await runCmd(process.execPath, ["-e", script, path.join(dir, "package.json"), ...deps], dir, 60000);
+  const r = await runCmd(process.execPath, ["-e", script, path.join(dir, "package.json"), ...deps], dir, 60000, {}, evidence);
   return r.code === 0
     ? { ok: true, detail: `all ${deps.length} declared dependencies load (${deps.join(", ")})` }
     : { ok: false, detail: tail(r.output.trim(), 400) || "a dependency failed to load" };
@@ -291,7 +324,7 @@ export function frontendWiringCheck(files: Record<string, string>, plan: AgentPr
   return { name, ok: true, detail: `page calls every required endpoint with relative paths (${required.map(reqText).join(", ")})` };
 }
 
-export async function testProject(dir: string, files: Record<string, string>, tests: AgentEndpointTest[], env: Record<string, string> = {}, plan?: AgentProjectPlan, opts?: { strictAuthHygiene?: boolean }): Promise<TestReport> {
+export async function testProject(dir: string, files: Record<string, string>, tests: AgentEndpointTest[], env: Record<string, string> = {}, plan?: AgentProjectPlan, opts?: { strictAuthHygiene?: boolean; evidence?: GateEvidence }): Promise<TestReport> {
   const results: CheckResult[] = [];
   let log = "";
   const envKeys = Object.keys(env);
@@ -333,10 +366,10 @@ export async function testProject(dir: string, files: Record<string, string>, te
   // ship (build 13). Static, so it runs in every gate (fresh builds,
   // edits, post-deploy repair verification) whenever a plan is known.
   if (plan) results.push(frontendWiringCheck(files, plan));
-  results.push(...await syntaxChecks(dir, files));
+  results.push(...await syntaxChecks(dir, files, opts?.evidence));
   if (results.some(r => !r.ok)) return { ok: false, results, log, testedAt: new Date().toISOString() };
 
-  const install = await runCmd("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], dir, 240000);
+  const install = await runCmd("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], dir, 240000, {}, opts?.evidence);
   log += "\n[npm install]\n" + tail(install.output, 1500);
   results.push({ name: "Install dependencies", ok: install.code === 0, detail: install.code === 0 ? "npm install succeeded" : tail(install.output, 500) });
   if (install.code !== 0) return { ok: false, results, log: tail(log), testedAt: new Date().toISOString() };
@@ -345,19 +378,19 @@ export async function testProject(dir: string, files: Record<string, string>, te
   // blaming the app for a boot failure. A corrupt tree earns ONE clean
   // reinstall (node_modules wiped) — only a tree that still cannot load
   // afterwards fails the gate here.
-  const integrity = await smokeLoadDeps(dir);
+  const integrity = await smokeLoadDeps(dir, opts?.evidence);
   if (integrity.ok) {
     results.push({ name: "Install integrity", ok: true, detail: integrity.detail });
   } else {
     log += `\n[install integrity] dependency smoke-load failed (${integrity.detail}) — wiping node_modules and reinstalling once\n`;
     await fs.rm(path.join(dir, "node_modules"), { recursive: true, force: true }).catch(() => {});
-    const reinstall = await runCmd("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], dir, 240000);
+    const reinstall = await runCmd("npm", ["install", "--omit=dev", "--no-audit", "--no-fund"], dir, 240000, {}, opts?.evidence);
     log += "\n[npm install — clean reinstall]\n" + tail(reinstall.output, 1500);
     if (reinstall.code !== 0) {
       results.push({ name: "Install integrity", ok: false, detail: `dependency smoke-load failed (${integrity.detail}) and the clean reinstall also failed: ${tail(reinstall.output, 300)}` });
       return { ok: false, results, log: tail(log), testedAt: new Date().toISOString() };
     }
-    const retry = await smokeLoadDeps(dir);
+    const retry = await smokeLoadDeps(dir, opts?.evidence);
     results.push({
       name: "Install integrity",
       ok: retry.ok,
@@ -373,7 +406,7 @@ export async function testProject(dir: string, files: Record<string, string>, te
   let child: ChildProcess | null = null;
   const bootAttempt = async (): Promise<{ up: boolean; proc: ChildProcess }> => {
     serverOut = "";
-    const c = spawn(process.execPath, ["server.js"], { cwd: dir, env: { ...process.env, ...env, PORT: String(port), NODE_ENV: "test" }, stdio: ["ignore", "pipe", "pipe"] });
+    const c = spawn(process.execPath, ["server.js"], { cwd: dir, env: scrubbedChildEnv(dir, { ...env, PORT: String(port), NODE_ENV: "test" }), stdio: ["ignore", "pipe", "pipe"] });
     c.stdout?.on("data", (d) => { serverOut = (serverOut + d.toString()).slice(-50000); });
     c.stderr?.on("data", (d) => { serverOut = (serverOut + d.toString()).slice(-50000); });
     const up = await waitForServer(port, c);
@@ -636,25 +669,40 @@ async function fetchCheck(name: string, url: string, expectStatuses: number[]): 
 // for image understanding (verified contract: {imageBase64, query} ->
 // {data:{reply}}). Judges only CLEAR breakage; any failure of the vision
 // service itself returns ok:null and never blocks a build.
+// The free-model ladder (Gemini Flash-Lite -> Groq Qwen) is tried first;
+// Casper Qwen is the fallback, exactly as in Bera AI's vision ladder.
+function parseVisionReply(reply: string): { ok: boolean | null; issues: string[]; detail: string } | null {
+  const m = reply.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  let parsed: any;
+  try { parsed = JSON.parse(m[0]); } catch { return null; }
+  const issues = Array.isArray(parsed.issues) ? parsed.issues.map((i: any) => String(i)).slice(0, 5) : [];
+  const ok = parsed.ok === false ? false : true;
+  return { ok, issues, detail: ok ? "Vision check: the page looks intact" : `Vision check: the page looks broken — ${issues.join("; ") || "unspecified"}` };
+}
+
 async function visionCheck(jpegDataUri: string): Promise<{ ok: boolean | null; issues: string[]; detail: string }> {
+  const query = "This is a screenshot of a newly deployed web app. Is the page VISIBLY broken? Reply with ONLY a JSON object: {\"ok\": boolean, \"issues\": [short strings]}. ok=false ONLY for clear breakage: an error message or stack trace shown on the page, a blank or missing content area, placeholder/lorem ipsum text, raw JSON or code dumped as the page, or overlapping unreadable layout. Simple or plain styling is FINE — ok=true.";
+  const freeReply = await visionViaFreeLadder(jpegDataUri, query).catch(() => "");
+  if (freeReply) {
+    const parsed = parseVisionReply(freeReply);
+    if (parsed) return parsed;
+  }
   try {
     const r = await fetch("https://apiz.xcasper.space/api/ai/qwen", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         imageBase64: jpegDataUri,
-        query: "This is a screenshot of a newly deployed web app. Is the page VISIBLY broken? Reply with ONLY a JSON object: {\"ok\": boolean, \"issues\": [short strings]}. ok=false ONLY for clear breakage: an error message or stack trace shown on the page, a blank or missing content area, placeholder/lorem ipsum text, raw JSON or code dumped as the page, or overlapping unreadable layout. Simple or plain styling is FINE — ok=true."
+        query
       }),
       signal: AbortSignal.timeout(45000)
     });
     const data: any = await r.json().catch(() => null);
     const reply = String(data?.data?.reply || "");
-    const m = reply.match(/\{[\s\S]*\}/);
-    if (!m) return { ok: null, issues: [], detail: "Vision check replied without a verdict — treated as unavailable" };
-    const parsed = JSON.parse(m[0]);
-    const issues = Array.isArray(parsed.issues) ? parsed.issues.map((i: any) => String(i)).slice(0, 5) : [];
-    const ok = parsed.ok === false ? false : true;
-    return { ok, issues, detail: ok ? "Vision check: the page looks intact" : `Vision check: the page looks broken — ${issues.join("; ") || "unspecified"}` };
+    const parsed = parseVisionReply(reply);
+    if (!parsed) return { ok: null, issues: [], detail: "Vision check replied without a verdict — treated as unavailable" };
+    return parsed;
   } catch {
     return { ok: null, issues: [], detail: "Vision check unavailable (the vision service did not answer)" };
   }

@@ -32,14 +32,39 @@ type AgentBuild = {
   buildLog?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
+  elapsedMs?: number | null;
+};
+
+type BuildActivity = {
+  id: number;
+  seq: number;
+  kind: string;
+  label: string;
+  detail?: string | null;
+  command?: string | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  files?: string[];
+  commands?: Array<{ command: string; exitCode: number | null; durationMs: number; timedOut?: boolean }>;
+  ok?: boolean | null;
+  createdAt?: string | null;
 };
 
 const STAGES = ["planning", "generating", "testing", "publishing", "deploying", "verifying", "live"] as const;
 const STAGE_LABELS: Record<string, string> = { planning: "Plan", generating: "Build", testing: "Test APIs", publishing: "Publish", deploying: "Deploy", verifying: "Live check", live: "Live" };
 
+// Statuses in which a build is still working (the elapsed clock ticks,
+// the face broadcasts "working", and Cancel is offered). Everything else
+// — live, failed, cancelled, awaiting_confirm — is settled or waiting.
+const WORKING_STATUSES = ["planning", "generating", "testing", "publishing", "deploying", "verifying", "cancelling"];
+function isWorking(status: string) {
+  return WORKING_STATUSES.includes(status);
+}
+
 function statusTone(status: string) {
   if (status === "live") return "border-accent/30 bg-accent/10 text-accent";
   if (status === "failed") return "border-destructive/30 bg-destructive/10 text-destructive";
+  if (status === "cancelled") return "border-border bg-muted/30 text-muted-foreground";
   return "border-primary/30 bg-primary/10 text-primary";
 }
 
@@ -53,6 +78,9 @@ function stageLabel(status: string) {
     case "verifying": return "Checking the live deployment…";
     case "live": return "Live";
     case "failed": return "Failed";
+    case "awaiting_confirm": return "Plan ready — waiting for your confirmation before anything is built or published.";
+    case "cancelling": return "Cancelling — stopping at the next safe point…";
+    case "cancelled": return "Cancelled";
     default: return status;
   }
 }
@@ -80,6 +108,16 @@ function ElapsedTimer({ build, active }: { build: AgentBuild; active: boolean })
   if (!build.createdAt) return null;
   const start = new Date(build.createdAt).getTime();
   if (Number.isNaN(start)) return null;
+  // Finished builds use the server's own elapsed time (createdAt ->
+  // updatedAt as the server measured it); a working build ticks live.
+  if (!active && typeof build.elapsedMs === "number") {
+    return (
+      <span className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
+        <Clock className="h-3.5 w-3.5" />
+        {`Worked for ${formatElapsed(build.elapsedMs)}`}
+      </span>
+    );
+  }
   const end = active ? Date.now() : build.updatedAt ? new Date(build.updatedAt).getTime() : start;
   return (
     <span className="inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
@@ -229,12 +267,79 @@ function classifyLogLine(text: string): string {
   return "Log";
 }
 
-// Activity timeline: the build's own log lines as rows, plus a summary
-// built only from counts the log and the API actually carry (files
-// generated, endpoints tested, URLs explored, publish target). No command
-// count is ever shown — the log records no shell commands.
+// Activity timeline: the build's REAL evidence rows from
+// GET /agent-bera/builds/:id/activity — the exact shell command with
+// its exit code and duration, the files a step touched, and whether
+// its verification passed. Rows arrive as the agent works (the page's
+// live stream refreshes the build, which re-fetches this list). When
+// a build has no structured rows yet (an older build, or one whose
+// activity recording failed), the timeline falls back to the build's
+// own log lines — and says so, instead of inventing commands.
 function ActivityTimeline({ build }: { build: AgentBuild }) {
+  const [activities, setActivities] = useState<BuildActivity[] | null>(null);
+  const lastFetchRef = useRef(0);
+  useEffect(() => {
+    let cancelled = false;
+    const now = Date.now();
+    if (now - lastFetchRef.current < 1000) return;
+    lastFetchRef.current = now;
+    apiFetch(`/api/agent-bera/builds/${build.id}/activity`)
+      .then((r: any) => { if (!cancelled && Array.isArray(r?.activities)) setActivities(r.activities); })
+      .catch(() => { /* keep the log-lines fallback */ });
+    return () => { cancelled = true; };
+  }, [build.id, build.updatedAt]);
   const lines = parseBuildLog(build.buildLog);
+  if (activities && activities.length > 0) {
+    const kindLabel = (kind: string) => {
+      switch (kind) {
+        case "plan": return "Plan";
+        case "generate": return "Build";
+        case "test": return "Verify";
+        case "repair": return "Fix";
+        case "publish": return "Publish";
+        case "deploy": return "Deploy";
+        case "verify": return "Verify";
+        case "error": return "Error";
+        default: return "Log";
+      }
+    };
+    const fmtTime = (iso: string | null | undefined) => {
+      if (!iso) return null;
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime()) ? null : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    };
+    return (
+      <div className="space-y-1.5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Activity</p>
+        <p className="text-xs text-muted-foreground">{activities.length} real step{activities.length === 1 ? "" : "s"} — commands, exit codes and files touched, as the agent did them.</p>
+        <ol className="space-y-1 rounded-lg border border-border/60 bg-muted/20 px-3 py-2">
+          {activities.map((a) => (
+            <li key={a.id} className="flex items-start gap-2 text-xs">
+              <span className="shrink-0 rounded border border-border bg-background px-1.5 py-px font-mono text-[10px] text-muted-foreground">{kindLabel(a.kind)}</span>
+              {fmtTime(a.createdAt) && <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{fmtTime(a.createdAt)}</span>}
+              <span className="min-w-0">
+                <span className={a.ok === false ? "font-medium text-destructive" : "text-muted-foreground"}>{a.label}</span>
+                {typeof a.durationMs === "number" && <span className="ml-2 font-mono text-[10px] text-muted-foreground">{(a.durationMs / 1000).toFixed(1)}s</span>}
+                {a.command && <span className="mt-0.5 block truncate font-mono text-[11px] text-foreground/80">$ {a.command}{typeof a.exitCode === "number" ? `  → exit ${a.exitCode}` : ""}</span>}
+                {a.commands && a.commands.length > 0 && (
+                  <span className="mt-0.5 block space-y-0.5">
+                    {a.commands.slice(0, 4).map((c, i) => (
+                      <span key={i} className="block truncate font-mono text-[11px] text-foreground/80">
+                        {c.exitCode === 0 ? "✓" : c.exitCode === null ? "…" : "✗"} {c.command} <span className="text-muted-foreground">({typeof c.exitCode === "number" ? `exit ${c.exitCode}, ` : ""}{(c.durationMs / 1000).toFixed(1)}s)</span>
+                      </span>
+                    ))}
+                    {a.commands.length > 4 && <span className="block text-[11px] text-muted-foreground">+{a.commands.length - 4} more command{a.commands.length - 4 === 1 ? "" : "s"}</span>}
+                  </span>
+                )}
+                {a.files && a.files.length > 0 && <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">{a.files.join(", ")}</span>}
+                {a.detail && <span className="mt-0.5 block whitespace-pre-wrap text-[11px] text-muted-foreground">{a.detail}</span>}
+              </span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    );
+  }
   if (lines.length === 0) return null;
   const summary: string[] = [];
   const gen = (build.buildLog || "").match(/Generated (\d+) files:/);
@@ -259,9 +364,74 @@ function ActivityTimeline({ build }: { build: AgentBuild }) {
           </li>
         ))}
       </ol>
-      <p className="text-[11px] text-muted-foreground">Each row is a line from this build's own log. The log records no shell commands, so no command count is shown.</p>
+      <p className="text-[11px] text-muted-foreground">No structured activity rows for this build yet — these rows are lines from its own log. New builds record every step with its command, exit code and files touched.</p>
     </div>
   );
+}
+
+// Confirm / cancel card. Awaiting confirmation: the plan is shown with
+// its resources and endpoints, and nothing is built, published or
+// deployed until the user confirms. In flight: Cancel stops the build
+// at its next safe point (before the next publish/deploy step).
+// Cancelling: a waiting note — the pipeline finalises it itself.
+function ConfirmBuildCard({ build, onDone }: { build: AgentBuild; onDone: () => void }) {
+  const { toast } = useToast();
+  const [busy, setBusy] = useState("");
+  const act = async (kind: "confirm" | "cancel") => {
+    setBusy(kind);
+    try {
+      await apiFetch(`/api/agent-bera/builds/${build.id}/${kind}`, { method: "POST" });
+      toast({
+        title: kind === "confirm" ? "Build confirmed" : "Build cancelled",
+        description: kind === "confirm"
+          ? "Agent Bera is now generating, testing, publishing and deploying your app — watch the activity below."
+          : "Nothing was built, published or deployed.",
+      });
+      onDone();
+    } catch (err: any) {
+      toast({ title: kind === "confirm" ? "Could not confirm" : "Could not cancel", description: err?.error || "Try again.", variant: "destructive" });
+    } finally { setBusy(""); }
+  };
+  if (build.status === "awaiting_confirm") {
+    return (
+      <div className="space-y-2 rounded-lg border border-primary/40 bg-primary/5 px-3 py-3">
+        <p className="text-sm font-medium">Plan ready — confirm to build</p>
+        <p className="text-xs text-muted-foreground">
+          {build.plan?.appName ? `${build.plan.appName} — ` : ""}
+          {build.plan ? `${build.plan.resources?.length ?? 0} resource(s), ${build.plan.endpoints?.length ?? 0} API endpoint(s)` : "The plan is still being written…"}
+          {build.plan?.summary ? ` — ${build.plan.summary}` : ""}
+        </p>
+        {build.plan?.endpoints && build.plan.endpoints.length > 0 && (
+          <p className="text-xs text-muted-foreground">API: {build.plan.endpoints.map((e) => `${e.method} ${e.path}`).join(" · ")}</p>
+        )}
+        <p className="text-xs text-muted-foreground">Confirming runs the full pipeline: generate → test in a sandbox → publish to your GitHub → deploy on BERAHOST → live check. Nothing is published or deployed until you confirm.</p>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button size="sm" onClick={() => act("confirm")} disabled={busy !== ""}>
+            {busy === "confirm" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+            Confirm &amp; build
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => act("cancel")} disabled={busy !== ""}>
+            {busy === "cancel" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+            Cancel
+          </Button>
+        </div>
+      </div>
+    );
+  }
+  if (isWorking(build.status)) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={() => act("cancel")} disabled={busy !== ""}>
+          {busy === "cancel" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+          Cancel build
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          {build.status === "cancelling" ? "Cancelling — stopping at the next safe point, before the next publish or deploy step." : "Stops the build before its next step — nothing after the cancel point is published or deployed."}
+        </span>
+      </div>
+    );
+  }
+  return null;
 }
 
 // Explicit stage timeline: every stage as its own row with its evidence
@@ -438,7 +608,7 @@ function BuildLifecycleActions({ build, onDone }: { build: AgentBuild; onDone: (
       </div>
     );
   }
-  if (build.status === "failed" && !build.repoUrl) {
+  if ((build.status === "failed" || build.status === "cancelled") && !build.repoUrl) {
     return (
       <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
         <Button size="sm" variant="outline" onClick={retry} disabled={busy === "retry"}>
@@ -790,18 +960,17 @@ export default function AgentBeraPage() {
     loadGithub();
   }, []);
 
-  // Poll fast while any build is in flight so the build console streams
-  // like a terminal; relax when everything has settled.
-  const anyActive = builds.some((b) => b.status !== "live" && b.status !== "failed");
-  useEffect(() => {
-    const timer = window.setInterval(load, anyActive ? 2000 : 4000);
-    return () => window.clearInterval(timer);
-  }, [anyActive]);
+  // Live stream, not polling: one EventSource per open task. The server
+  // pushes status/activity events as the agent works (plan, command
+  // finished, test results, publish, deploy, live); every event refreshes
+  // the list, and EventSource reconnects automatically, resuming from
+  // its last event id. No interval, no 2s/4s polling loop.
+  const anyActive = builds.some((b) => isWorking(b.status));
 
   // The first build still in flight drives this page's living face and
   // is broadcast to the Bera Guide, which mirrors the working state
   // (fast ring, typing dots, stage) in its corner of every page.
-  const activeBuild = builds.find(b => b.status !== "live" && b.status !== "failed");
+  const activeBuild = builds.find(b => isWorking(b.status));
   useEffect(() => {
     const detail = activeBuild ? { active: true, stage: activeBuild.status } : { active: false };
     try {
@@ -814,6 +983,20 @@ export default function AgentBeraPage() {
   // The open task: the one the user clicked in the history list, else the
   // build still in flight, else the newest build.
   const selected = builds.find((b) => b.id === selectedId) ?? activeBuild ?? builds[0] ?? null;
+
+  // Live stream for the open task (see the note above: EventSource, not
+  // polling). Subscribes to the selected build — or the one still in
+  // flight — and refreshes the list on every event the server pushes.
+  const streamBuildId = selected?.id ?? activeBuild?.id ?? null;
+  useEffect(() => {
+    if (!streamBuildId) return;
+    const es = new EventSource(`/api/agent-bera/builds/${streamBuildId}/events`);
+    const refresh = () => load();
+    for (const type of ["status", "plan", "command.finished", "file.written", "test.result", "build.result", "error", "publish", "deploy", "live", "activity"]) {
+      es.addEventListener(type, refresh);
+    }
+    return () => es.close();
+  }, [streamBuildId]);
   const newTask = () => {
     const el = document.getElementById("agent-bera-composer") as HTMLTextAreaElement | null;
     el?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -846,7 +1029,7 @@ export default function AgentBeraPage() {
       setPrompt("");
       setEnvText("");
       setUseBuiltinDb(false);
-      toast({ title: "Agent Bera is on it", description: "Planning, coding the backend, testing the APIs, then publishing — watch the progress below." });
+      toast({ title: "Agent Bera is planning your app", description: "Review the plan below, then confirm to build — nothing is published or deployed until you confirm." });
       await load();
       setSelectedId(null);
     } catch (err: any) {
@@ -957,7 +1140,7 @@ export default function AgentBeraPage() {
                 </span>
                 <span className="mt-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span className="truncate">{b.createdAt ? formatShortDate(b.createdAt) : ""}</span>
-                  <ElapsedTimer build={b} active={b.status !== "live" && b.status !== "failed"} />
+                  <ElapsedTimer build={b} active={isWorking(b.status)} />
                 </span>
                 <span className="mt-1 block truncate text-xs text-muted-foreground">{b.prompt}</span>
               </button>
@@ -975,7 +1158,7 @@ export default function AgentBeraPage() {
           </Card>
         )}
         {builds.filter((b) => !selected || b.id === selected.id).map((b) => {
-          const active = b.status !== "live" && b.status !== "failed";
+          const active = isWorking(b.status);
           return (
             <Card key={b.id} className="overflow-hidden">
               <CardContent className="space-y-4 py-5">
@@ -992,6 +1175,8 @@ export default function AgentBeraPage() {
                   <div className="rounded-lg bg-muted/50 px-3 py-2 text-sm">{b.prompt}</div>
                   {b.plan?.summary && <p className="text-xs text-muted-foreground">{b.plan.summary}</p>}
                 </div>
+
+                <ConfirmBuildCard build={b} onDone={load} />
 
                 <StageStepper build={b} />
 
