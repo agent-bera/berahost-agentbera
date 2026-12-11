@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRoute, Link, useLocation } from "wouter";
 import { motion } from "framer-motion";
 import { useForm } from "react-hook-form";
@@ -31,6 +31,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form";
 
@@ -70,6 +71,19 @@ export default function BotDetails() {
   // Dynamic schema generation based on bot requirements
   const [formData, setFormData] = useState<Record<string, string>>({});
   const [customName, setCustomName] = useState("");
+
+  // Bera AI feature toggles (bot.settingToggles, from GET /bots/:id).
+  // Pre-filled from each toggle's default; sent as env vars "1"/"0" on deploy.
+  const settingToggles = (bot as any)?.settingToggles as
+    | { env: string; label: string; desc: string; default: boolean }[]
+    | undefined;
+  const [toggleValues, setToggleValues] = useState<Record<string, boolean>>({});
+  const togglesKey = settingToggles?.map((t) => t.env).join(",");
+  useEffect(() => {
+    if (settingToggles && settingToggles.length > 0) {
+      setToggleValues(Object.fromEntries(settingToggles.map((t) => [t.env, t.default])));
+    }
+  }, [togglesKey]); // eslint-disable-line react-hooks/exhaustive-deps
   
   const handleInputChange = (key: string, value: string) => {
     setFormData(prev => ({ ...prev, [key]: value }));
@@ -94,7 +108,15 @@ export default function BotDetails() {
     createDeploymentMutation.mutate({
       data: {
         botId,
-        envVars: formData,
+        // Feature toggles go out as env vars "1"/"0" — the bot reads the
+        // same names with the same defaults. Explicit toggle values win
+        // over anything typed in the optional-vars box.
+        envVars: {
+          ...formData,
+          ...Object.fromEntries(
+            Object.entries(toggleValues).map(([k, v]) => [k, v ? "1" : "0"]),
+          ),
+        },
         customName: customName.trim() || undefined,
       }
     });
@@ -322,6 +344,36 @@ export default function BotDetails() {
                         <p className="text-[10px] text-muted-foreground font-mono">{String(desc)}</p>
                       </div>
                     ))}
+                  </div>
+                )}
+                {settingToggles && settingToggles.length > 0 && (
+                  <div className="space-y-4 pt-4 border-t border-border/50">
+                    <h3 className="text-sm font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2">Bot Features</h3>
+                    <p className="text-[10px] text-muted-foreground font-mono">
+                      Set these before deploying. You can change them later from the deployment&apos;s
+                      Config tab (takes effect after a restart) or live from WhatsApp with the
+                      bot&apos;s own commands, once that bot update lands.
+                    </p>
+                    <div className="space-y-3">
+                      {settingToggles.map((t) => (
+                        <div key={t.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
+                          <div>
+                            <Label htmlFor={`toggle-${t.env}`} className="font-mono text-xs">
+                              {t.label}
+                            </Label>
+                            <p className="text-[10px] text-muted-foreground font-mono">{t.desc}</p>
+                            <p className="text-[10px] text-muted-foreground/60 font-mono">{t.env} · default {t.default ? "on" : "off"}</p>
+                          </div>
+                          <Switch
+                            id={`toggle-${t.env}`}
+                            checked={toggleValues[t.env] ?? t.default}
+                            onCheckedChange={(checked) =>
+                              setToggleValues((prev) => ({ ...prev, [t.env]: checked }))
+                            }
+                          />
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 

@@ -28,6 +28,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 
 const BASE = import.meta.env.BASE_URL;
 const apiFetch = (path: string, opts?: RequestInit) =>
@@ -721,6 +722,54 @@ export default function DeploymentConsole() {
                     </div>
                   </div>
                 )}
+
+                {/* ── BOT FEATURES (Bera AI toggles) ── */}
+                {/* PUT /deployments/:id/env only merges the stored env — it does
+                    NOT restart the bot, so toggles saved here take effect on
+                    the next restart. The bot's own WhatsApp commands flip the
+                    same settings live without a restart, once that bot update
+                    lands. Values are kept in envVars so the SAVE CONFIGURATION
+                    button below saves them together with the other vars. */}
+                {((deployment.bot as any)?.settingToggles as
+                  | { env: string; label: string; desc: string; default: boolean }[]
+                  | undefined)?.length ? (
+                  <div className="space-y-4">
+                    <h3 className="text-xs font-bold font-mono text-muted-foreground uppercase border-b border-border/50 pb-2 tracking-widest">
+                      Bot Features
+                    </h3>
+                    <p className="text-[10px] font-mono text-muted-foreground">
+                      Saved with the configuration below — restart the bot after saving for
+                      changes to take effect. The bot&apos;s WhatsApp commands flip the same
+                      settings live without a restart, once that bot update lands.
+                    </p>
+                    <div className="space-y-3">
+                      {((deployment.bot as any).settingToggles as { env: string; label: string; desc: string; default: boolean }[]).map((t) => {
+                        const raw = envVars[t.env];
+                        const checked = raw == null || raw.trim() === ""
+                          ? t.default
+                          : raw.trim().toLowerCase() === "1" || raw.trim().toLowerCase() === "true";
+                        return (
+                          <div key={t.env} className="flex items-center justify-between gap-4 bg-background/30 rounded-lg px-3 py-2 border border-border/30">
+                            <div>
+                              <Label htmlFor={`toggle-${t.env}`} className="font-mono text-xs">
+                                {t.label}
+                              </Label>
+                              <p className="text-[10px] text-muted-foreground font-mono">{t.desc}</p>
+                              <p className="text-[10px] text-muted-foreground/60 font-mono">{t.env} · default {t.default ? "on" : "off"}</p>
+                            </div>
+                            <Switch
+                              id={`toggle-${t.env}`}
+                              checked={checked}
+                              onCheckedChange={(on) =>
+                                setEnvVars((prev) => ({ ...prev, [t.env]: on ? "1" : "0" }))
+                              }
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
 
                 {/* ── OPTIONAL VARIABLES ── */}
                 {deployment.bot?.optionalVars && Object.entries(deployment.bot.optionalVars as Record<string, string>).length > 0 && (

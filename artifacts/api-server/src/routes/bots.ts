@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, botsTable, platformSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { DEPLOYMENT_COSTS } from "../lib/coins";
+import { settingTogglesForBot } from "../lib/botSettings";
 
 const router = Router();
 
@@ -31,6 +32,10 @@ function serializeBot(bot: typeof botsTable.$inferSelect, includeRepoUrl = false
     sessionGuideUrl: bot.sessionGuideUrl,
     sessionPrefix: bot.sessionPrefix,
     sqliteSettingsPaths: bot.sqliteSettingsPaths,
+    // Bera AI (cloud-bera) feature toggles — the 12 on/off env vars the
+    // deploy form and Config tab render as switches. Empty for other bots.
+    // The bot side reads the same env names with the same defaults.
+    settingToggles: settingTogglesForBot(bot.repoUrl),
     systemDeps: bot.systemDeps,
     startCommand: bot.startCommand,
     version: bot.version,

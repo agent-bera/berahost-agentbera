@@ -2942,6 +2942,14 @@ components:
           type: integer
         createdAt:
           type: string
+        settingToggles:
+          type: array
+          description: >
+            Bera AI (cloud-bera) feature toggles — the 12 on/off env vars
+            rendered as switches in the deploy form and Config tab. Empty
+            for every other bot. Each entry is a BotSettingToggle.
+          items:
+            $ref: '#/components/schemas/BotSettingToggle'
       required:
         - id
         - name
@@ -2950,6 +2958,33 @@ components:
         - isFeatured
         - version
         - createdAt
+
+    BotSettingToggle:
+      type: object
+      description: >
+        One Bera AI feature toggle. The platform writes the chosen value
+        as env var `env` ("1"/"0") at deploy time and via PUT
+        /deployments/{id}/env; the bot reads the same env names with the
+        same defaults, and its WhatsApp commands flip the same settings
+        live without a restart.
+      properties:
+        env:
+          type: string
+          example: BERA_STATUS_VIEW
+        label:
+          type: string
+          example: Status view
+        desc:
+          type: string
+          example: Auto-view statuses
+        default:
+          type: boolean
+          example: true
+      required:
+        - env
+        - label
+        - desc
+        - default
 
     CreateBotBody:
       type: object

@@ -7,6 +7,7 @@
  */
 import type { BotOptionalVars } from './botOptionalVars';
 import type { BotRequiredVars } from './botRequiredVars';
+import type { BotSettingToggle } from './botSettingToggle';
 
 export interface Bot {
   id: number;
@@ -28,4 +29,5 @@ export interface Bot {
   startCommand?: string | null;
   version: number;
   createdAt: string;
+  settingToggles?: BotSettingToggle[];
 }
