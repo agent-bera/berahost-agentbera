@@ -802,10 +802,6 @@ export async function startBotProcess(
     const sqliteSettingsPaths = ((botMeta as any)?.sqliteSettingsPaths as string[] | null) ?? [];
     const botName             = (botMeta as any)?.name as string | undefined;
     const installPackages = Array.isArray((botMeta as any)?.installPackages) ? (botMeta as any).installPackages.filter((value: unknown) => typeof value === "string" && /^[A-Za-z0-9@/_:.+-]+$/.test(value)).join(" ") : "";
-    if (installPackages) {
-      await emitLog(deploymentId, `[BERAHOST] Installing template packages: ${installPackages}`, "info");
-      await execAsync(`npm_config_registry=https://registry.npmjs.org npm install --legacy-peer-deps --no-save --no-audit --no-fund ${installPackages}`, { cwd: deployPath, timeout: 15 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
-    }
 
     // Session prefix check — only warn when the bot declares a required prefix
     // AND the session ID doesn't start with it.
@@ -829,8 +825,8 @@ export async function startBotProcess(
     // new directory entries pointing to the same inodes.
     const cacheKey = `bot_${depInfo?.botId ?? "0"}`;
     const nmCacheDir = `/tmp/berahost_nm_cache/${cacheKey}`;
-    // When the node_modules cache is present we restore it via hard links (instant)
-    // and then run `npm install --prefer-offline --ignore-scripts`.
+    // When the dependency fingerprint matches, restore node_modules via hard links
+    // and skip dependency resolution entirely.
     // The --ignore-scripts flag is critical: native modules like better-sqlite3 and
     // sharp store their prebuilt binaries inside node_modules.  When the cache is
     // already intact those binaries are there — running the postinstall scripts
@@ -840,12 +836,22 @@ export async function startBotProcess(
     //
     // On a FIRST install (no cache) we do NOT skip scripts — native modules need
     // their postinstall steps to download/compile the correct binary for this host.
+    const nmCacheMeta = `${nmCacheDir}.fingerprint`;
+    // Include every dependency manifest/lockfile in the repository plus the
+    // template-provided packages. A code-only deploy therefore reuses the
+    // hard-linked cache without asking pnpm to resolve the dependency graph;
+    // changing any dependency input safely forces a fresh install.
     const nmCacheSetup = [
+      `BERAHOST_DEP_FINGERPRINT=$({ find . -type d -name node_modules -prune -o -type d -name .git -prune -o -type f \\( -name package.json -o -name pnpm-lock.yaml -o -name package-lock.json -o -name npm-shrinkwrap.json -o -name yarn.lock \\) -print0 | sort -z | xargs -0 -r sha256sum; printf '%s\\n' 'installPackages=${installPackages}'; } | sha256sum | awk '{print $1}')`,
       `BERAHOST_CACHE_HIT=0`,
-      `if [ -d "${nmCacheDir}" ]; then`,
-      `  echo "[BERAHOST] Restoring node_modules from cache (${cacheKey})..."`,
+      `if [ -d "${nmCacheDir}" ] && [ -f "${nmCacheMeta}" ] && [ "$(cat "${nmCacheMeta}" 2>/dev/null)" = "$BERAHOST_DEP_FINGERPRINT" ]; then`,
+      `  echo "[BERAHOST] Restoring node_modules from dependency cache (${cacheKey})..."`,
+      `  rm -rf "${deployPath}/node_modules" 2>/dev/null || true`,
       `  cp -al "${nmCacheDir}" "${deployPath}/node_modules" 2>/dev/null || true`,
-      `  BERAHOST_CACHE_HIT=1`,
+      `  if [ -d "${deployPath}/node_modules" ]; then BERAHOST_CACHE_HIT=1; else echo "[BERAHOST] Dependency cache restore failed — installing fresh."; fi`,
+      `elif [ -d "${nmCacheDir}" ]; then`,
+      `  echo "[BERAHOST] Dependency manifest changed — invalidating node_modules cache."`,
+      `  rm -rf "${nmCacheDir}" "${nmCacheMeta}"`,
       `fi`,
     ].join("\n");
     const nmCacheSave = [
@@ -861,25 +867,12 @@ export async function startBotProcess(
       `rm -rf "${nmCacheDir}.old" 2>/dev/null || true`,
       `[ -d "${nmCacheDir}" ] && mv "${nmCacheDir}" "${nmCacheDir}.old" 2>/dev/null || true`,
       `mv "$BERAHOST_CACHE_TMP" "${nmCacheDir}" 2>/dev/null && rm -rf "${nmCacheDir}.old" 2>/dev/null || true`,
+      `printf '%s\\n' "$BERAHOST_DEP_FINGERPRINT" > "${nmCacheMeta}.tmp.$$" && mv "${nmCacheMeta}.tmp.$$" "${nmCacheMeta}"`,
       `echo "[BERAHOST] Cache updated."`,
     ].join("\n");
-    // npm install command varies by whether the cache was hit.
-    // After a cache-hit install we run a quick integrity check: try to load a
-    // handful of common bot dependencies.  If any fail (e.g. fs-extra lib/
-    // directory missing after a partial cache update), we wipe the bad cache
-    // entry and do a fresh full install so the bot doesn't crash at startup
-    // with MODULE_NOT_FOUND.
-    // Common npm install environment variables applied to every install.
-    // PUPPETEER_SKIP_DOWNLOAD / PUPPETEER_SKIP_CHROMIUM_DOWNLOAD:
-    //   Flash-MD and a few other bots list puppeteer as a dependency.
-    //   Puppeteer's postinstall script tries to download a 150-300 MB Chromium
-    //   binary — this times out on production, fills disk, and isn't needed
-    //   (the bots use puppeteer for lightweight scraping that works with
-    //   --no-sandbox and a system Chromium if available).  Skipping the download
-    //   lets the rest of the install complete in seconds.
-    // PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: same rationale for playwright.
-    // NPM_CONFIG_OPTIONAL=false: prevents native optional deps (sharp, canvas)
-    //   from aborting the install if they fail to compile.
+    // A matching cache is already a reconciled install. Only validate a few
+    // declared modules; if the cache is incomplete, fall back to one clean
+    // install and refresh the fingerprinted cache.
     const npmInstallEnv =
       `PUPPETEER_SKIP_DOWNLOAD=true ` +
       `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true ` +
@@ -890,13 +883,6 @@ export async function startBotProcess(
       `npm_config_registry=https://registry.npmjs.org `;
 
     // ─── npm install heartbeat ───────────────────────────────────────────────
-    // npm is completely silent while downloading packages.  For bots with many
-    // dependencies (e.g. Atassa-MD has ~600) a cold install takes 30-50 minutes.
-    // Without output the watchdog fires and kills the process mid-install, which
-    // leaves node_modules in a partial state (ENOTEMPTY on next run, EPIPE etc).
-    //
-    // Fix: run a background loop that prints a progress line every 60 s so the
-    // watchdog always sees recent output and never fires during install.
     const heartbeatCmd = [
       `(__BH_HB_I=0; while true; do`,
       `  sleep 60`,
@@ -911,28 +897,17 @@ export async function startBotProcess(
     ].join("\n");
 
     // Shell function that verifies sharp's native binary actually loads.
-    // If it doesn't (missing/wrong-arch .node file), we delete the broken
-    // binary and force-download the correct linux-x64 prebuilt directly via
-    // npm run install inside the sharp package dir (triggers node-pre-gyp).
-    // pnpm rebuild runs the "build" script (source compile) — NOT what we want.
-    // npm run install inside the package dir runs the "install" lifecycle script
-    // which calls node-pre-gyp to download the prebuilt binary from GitHub.
     const sharpFixFn = [
       `__bh_fix_sharp() {`,
       `  if node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `    echo "[BERAHOST] ./node_modules/sharp already working — skipping"`,
       `  else`,
       `    echo "[BERAHOST] sharp binary invalid or missing — reinstalling for linux-x64..."`,
-      // Delete broken binary so node-pre-gyp doesn't skip the download
       `    find ./node_modules -path "*/sharp/build/Release/*.node" -delete 2>/dev/null || true`,
       `    SHARP_VERSION=$(node --input-type=commonjs -e "try{console.log(require('./node_modules/sharp/package.json').version);}catch(e){console.log('0.32.6');}" 2>/dev/null || echo "0.32.6")`,
-      // Strategy 1: npm run install inside the sharp package dir — this runs
-      // the "install" lifecycle script (node-pre-gyp download), NOT a source build.
       `    if [ -d "./node_modules/sharp" ]; then`,
       `      (cd ./node_modules/sharp && npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org npm run install 2>/dev/null) || true`,
       `    fi`,
-      // Strategy 2: if that didn't work, wipe sharp entirely and reinstall fresh
-      // (without --ignore-scripts so postinstall/install scripts run)
       `    if ! node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `      rm -rf ./node_modules/sharp 2>/dev/null || true`,
       `      npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org \\`,
@@ -941,7 +916,6 @@ export async function startBotProcess(
       `    fi`,
       `    node --input-type=commonjs -e "try{require('./node_modules/sharp');console.log('[BERAHOST] sharp OK');}catch(e){console.log('[BERAHOST] WARN: sharp still broken: '+e.message);}" 2>/dev/null || true`,
       `  fi`,
-      // Fix better-sqlite3 the same way — run its install script inside the package
       `  if ! node --input-type=commonjs -e "try{require('./node_modules/better-sqlite3');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `    if [ -d "./node_modules/better-sqlite3" ]; then`,
       `      (cd ./node_modules/better-sqlite3 && npm run install 2>/dev/null) || pnpm rebuild better-sqlite3 2>/dev/null || true`,
@@ -950,52 +924,33 @@ export async function startBotProcess(
       `}`,
     ].join("\n");
 
+    const templateInstallCmd = installPackages ? [
+      `if [ "$BERAHOST_CACHE_HIT" = "0" ]; then`,
+      `  echo "[BERAHOST] Installing template packages: ${installPackages}"`,
+      `  ${npmInstallEnv}npm install --legacy-peer-deps --no-save --no-audit --no-fund ${installPackages} 2>&1`,
+      `fi`,
+    ].join("\n") : "";
+
     const npmInstallCmd = [
       sharpFixFn,
       heartbeatCmd,
       `if [ "$BERAHOST_CACHE_HIT" = "1" ]; then`,
-      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
-      // Integrity check — verify that key modules actually resolve correctly.
-      // Checks ONLY modules listed in the bot's own package.json so that bots
-      // that don't have (e.g.) fs-extra never fail the check spuriously.
-      `  if ! node --input-type=commonjs -e "` +
-        `try{` +
-          `var pkg=JSON.parse(require('fs').readFileSync('./package.json','utf8'));` +
-          `var deps=Object.assign({},pkg.dependencies,pkg.optionalDependencies);` +
-          `['fs-extra','axios'].filter(function(m){return deps[m];}).forEach(function(m){` +
-            `try{require(m);}catch(e){if(e.code==='MODULE_NOT_FOUND')throw e;}` +
-          `});` +
-        `}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `    echo "[BERAHOST] Cache integrity check failed — clearing BERAHOST cache and reinstalling..."`,
-      `    rm -rf "${nmCacheDir}"`,
-      // Do NOT clear npm's own package cache (~/.npm) — that forces a full
-      // 600-package download which takes 30-50 min and triggers the watchdog.
-      // npm's cache is almost always valid; only the BERAHOST hard-link copy
-      // was corrupted.  --prefer-offline will use npm's cache for the reinstall.
-      `    rm -rf node_modules 2>/dev/null || true`,
-      // Use pnpm instead of npm for bot installs. npm 11.x crashes with
-      // "Exit handler never called!" even with --ignore-scripts, leaving
-      // @whiskeysockets/baileys uninstalled. pnpm does not have this bug,
-      // is faster (content-addressable store), and handles peer deps cleanly.
-      `    ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
-      `    __bh_fix_sharp`,
+      `  if ! node --input-type=commonjs -e "try{var pkg=JSON.parse(require('fs').readFileSync('./package.json','utf8'));var deps=Object.assign({},pkg.dependencies,pkg.optionalDependencies);['fs-extra','axios'].filter(function(m){return deps[m];}).forEach(function(m){try{require(m);}catch(e){if(e.code==='MODULE_NOT_FOUND')throw e;}});}catch(e){process.exit(1);}" 2>/dev/null; then`,
+      `    echo "[BERAHOST] Dependency cache integrity check failed — reinstalling once."`,
+      `    rm -rf "${nmCacheDir}" "${nmCacheMeta}" node_modules 2>/dev/null || true`,
+      `    BERAHOST_CACHE_HIT=0`,
       `  fi`,
-      // Always verify sharp's native binary after a cache-hit install.
-      // pnpm rebuild silently fails when build tools are missing, so we
-      // instead CHECK if sharp actually loads and, if not, delete the bad
-      // binary and force-download the correct linux-x64 prebuilt binary.
+      `fi`,
+      `if [ "$BERAHOST_CACHE_HIT" = "0" ]; then`,
+      `  rm -rf node_modules 2>/dev/null || true`,
+      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
       `  __bh_fix_sharp`,
       `else`,
-      // No BERAHOST cache hit — clean any partial node_modules left by a
-      // previously interrupted install (fixes ENOTEMPTY on retry).
-      `  rm -rf node_modules 2>/dev/null || true`,
-      // Same rationale: pnpm instead of npm, explicit public registry to avoid
-      // Replit's package-firewall.replit.local proxy (EAI_AGAIN in production).
-      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
       `  __bh_fix_sharp`,
       `fi`,
+      templateInstallCmd,
       heartbeatStop,
-    ].join("\n");
+    ].filter(Boolean).join("\n");
 
     // ─── Pre-injection script ────────────────────────────────────────────────
     // Some bots (e.g. Atassa-MD) read settings from SQLite ONCE at startup and
