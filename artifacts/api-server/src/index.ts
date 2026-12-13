@@ -10,6 +10,7 @@ import { eq, inArray, count, lt, ne, and } from "drizzle-orm";
 import { initFromSession, sendWhatsAppMessage, getWASenderStatus, onWASenderConnected } from "./lib/waSender";
 import bcrypt from "bcryptjs";
 import { runScheduledRestarts } from "./routes/scheduled";
+import { publicBaseUrl } from "./lib/publicUrl";
 
 const rawPort = process.env["PORT"];
 
@@ -256,34 +257,50 @@ async function main() {
       });
 
     // ─── Self-keepalive ────────────────────────────────────────────────────
-    // Replit Autoscale scales to ZERO instances when there is no inbound
-    // traffic — which kills all bot child processes.  To prevent this we
-    // ping our own health endpoint every 30 seconds.
+    // The host (Manus front door over a Cloud Run backend) scales to ZERO /
+    // throttles CPU when there is no inbound traffic through the PUBLIC
+    // domain — which freezes/kills every bot child process. That is why a
+    // bot only stayed alive while its owner kept the dashboard console
+    // open: the console's socket.io connection was the only real traffic.
     //
-    // IMPORTANT: localhost pings are invisible to Replit's autoscale router.
-    // Only requests that arrive through the public domain count as "traffic."
-    // Priority order for the keepalive target:
-    //   1. PLATFORM_URL env var — explicit production URL set by the operator
-    //      e.g. https://bot-deployment-platform.replit.app
-    //   2. REPLIT_DOMAINS — automatically set by Replit to the deployment domain
-    //   3. localhost — development fallback only
-    const explicitUrl = process.env["PLATFORM_URL"]?.trim();
-    const replitDomain = process.env["REPLIT_DOMAINS"]?.split(",")[0]?.trim();
-    const keepaliveUrl = explicitUrl
-      ? (explicitUrl.endsWith("/api/healthz") ? explicitUrl : `${explicitUrl.replace(/\/$/, "")}/api/healthz`)
-      : replitDomain
-        ? `https://${replitDomain}/api/healthz`
-        : `http://localhost:${port}/api/healthz`;
-
-    const KEEPALIVE_INTERVAL_MS = 30 * 1000;
+    // The old keepalive pinged PLATFORM_URL / REPLIT_DOMAINS and otherwise
+    // fell back to localhost. On Manus neither variable is set, so it
+    // pinged localhost — invisible to the host router, i.e. no keepalive
+    // at all. Fix: always target the public front door (publicBaseUrl()
+    // defaults to the managed manus.space host), and hold a continuous
+    // engine.io long-poll open against our own socket.io endpoint so the
+    // instance always has an active inbound request, exactly like an open
+    // console tab. A healthz ping every 20s runs alongside as a backstop.
+    const keepaliveBase = (process.env["PLATFORM_URL"]?.trim() || publicBaseUrl()).replace(/\/$/, "");
+    const keepaliveUrl = keepaliveBase.endsWith("/api/healthz") ? keepaliveBase : `${keepaliveBase}/api/healthz`;
     setInterval(async () => {
-      try {
-        await fetch(keepaliveUrl);
-      } catch {
-        // Transient network hiccup — not a problem, next ping will work
+      try { await fetch(keepaliveUrl); } catch { /* next ping retries */ }
+    }, 20 * 1000);
+    void (async () => {
+      for (;;) {
+        try {
+          // Engine.io polling handshake, then back-to-back long-polls.
+          // Each poll is held open by the server (~25s), so the instance
+          // never looks idle to the host.
+          const hs = await fetch(`${keepaliveBase}/api/ws/socket.io/?EIO=4&transport=polling`);
+          const text = await hs.text();
+          const sid = /"sid":"([^"]+)"/.exec(text)?.[1];
+          if (!sid) throw new Error("no sid in handshake");
+          for (;;) {
+            const poll = await fetch(`${keepaliveBase}/api/ws/socket.io/?EIO=4&transport=polling&sid=${sid}`);
+            const body = await poll.text();
+            if (!poll.ok) break;
+            // Answer engine.io ping ("2") with pong ("3") or the server
+            // drops the session after pingTimeout.
+            if (body.split("\x1e").includes("2")) {
+              await fetch(`${keepaliveBase}/api/ws/socket.io/?EIO=4&transport=polling&sid=${sid}`, { method: "POST", body: "3" }).catch(() => {});
+            }
+          }
+        } catch { /* fall through to retry */ }
+        await new Promise((r) => setTimeout(r, 5000));
       }
-    }, KEEPALIVE_INTERVAL_MS);
-    logger.info({ keepaliveUrl }, "Self-keepalive started (pings every 30s)");
+    })();
+    logger.info({ keepaliveUrl }, "Self-keepalive started (public healthz ping + held long-poll)");
 
     // ─── Scheduled restarts cron ───────────────────────────────────────────
     // Check every minute for deployments that need a scheduled restart
