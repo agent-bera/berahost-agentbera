@@ -897,24 +897,23 @@ export async function startBotProcess(
     ].join("\n");
 
     // Shell function that verifies sharp's native binary actually loads.
+    // Do not fall back to `npm install sharp`: npm reconstructs the entire
+    // dependency tree (600+ packages for Cloud Bera) and was the second
+    // install slowdown after the original cache regression. Repair only the
+    // existing package in place and leave a warning if its binary is still
+    // unavailable; the bot can still start and report its own feature error.
     const sharpFixFn = [
       `__bh_fix_sharp() {`,
       `  if node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `    echo "[BERAHOST] ./node_modules/sharp already working — skipping"`,
       `  else`,
       `    echo "[BERAHOST] sharp binary invalid or missing — reinstalling for linux-x64..."`,
-      `    find ./node_modules -path "*/sharp/build/Release/*.node" -delete 2>/dev/null || true`,
-      `    SHARP_VERSION=$(node --input-type=commonjs -e "try{console.log(require('./node_modules/sharp/package.json').version);}catch(e){console.log('0.32.6');}" 2>/dev/null || echo "0.32.6")`,
       `    if [ -d "./node_modules/sharp" ]; then`,
-      `      (cd ./node_modules/sharp && npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org npm run install 2>/dev/null) || true`,
+      `      if ! (cd ./node_modules/sharp && timeout 180 env npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org npm run install 2>&1); then`,
+      `        echo "[BERAHOST] WARNING: sharp native repair failed or timed out; continuing without full-tree reinstall."`,
+      `      fi`,
       `    fi`,
-      `    if ! node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
-      `      rm -rf ./node_modules/sharp 2>/dev/null || true`,
-      `      npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org \\`,
-      `        npm install "sharp@\${SHARP_VERSION}" --registry=https://registry.npmjs.org 2>/dev/null || \\`,
-      `      npm install --platform=linux --arch=x64 --registry=https://registry.npmjs.org "sharp@\${SHARP_VERSION}" 2>/dev/null || true`,
-      `    fi`,
-      `    node --input-type=commonjs -e "try{require('./node_modules/sharp');console.log('[BERAHOST] sharp OK');}catch(e){console.log('[BERAHOST] WARN: sharp still broken: '+e.message);}" 2>/dev/null || true`,
+      `    node --input-type=commonjs -e "try{require('./node_modules/sharp');console.log('[BERAHOST] sharp OK');}catch(e){console.log('[BERAHOST] WARNING: sharp still unavailable: '+e.message);}" 2>/dev/null || true`,
       `  fi`,
       `  if ! node --input-type=commonjs -e "try{require('./node_modules/better-sqlite3');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `    if [ -d "./node_modules/better-sqlite3" ]; then`,
@@ -943,9 +942,18 @@ export async function startBotProcess(
       `fi`,
       `if [ "$BERAHOST_CACHE_HIT" = "0" ]; then`,
       `  rm -rf node_modules 2>/dev/null || true`,
-      `  ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1 || ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1`,
+      `  echo "[BERAHOST] Installing repository dependencies (cold cache)..."`,
+      `  if ! ${npmInstallEnv}timeout 900 pnpm install --prefer-offline --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1; then`,
+      `    echo "[BERAHOST] Prefer-offline dependency install failed — retrying from the public registry..."`,
+      `    if ! ${npmInstallEnv}timeout 900 pnpm install --no-frozen-lockfile --ignore-scripts --registry=https://registry.npmjs.org 2>&1; then`,
+      `      echo "[BERAHOST] ERROR: dependency installation failed after both attempts."`,
+      `      exit 1`,
+      `    fi`,
+      `  fi`,
+      `  echo "[BERAHOST] Repository dependency install complete."`,
       `  __bh_fix_sharp`,
       `else`,
+      `  echo "[BERAHOST] Dependency cache hit — skipping pnpm install."`,
       `  __bh_fix_sharp`,
       `fi`,
       templateInstallCmd,
