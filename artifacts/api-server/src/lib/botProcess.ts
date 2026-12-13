@@ -3,7 +3,7 @@ import { promisify } from "util";
 import path from "path";
 import fs from "fs/promises";
 import { db, pool, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, sql } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
 import { patchReconnectBackoff } from "./reconnectBackoff";
@@ -582,7 +582,8 @@ async function resolveStartCommand(deployPath: string): Promise<string> {
 export async function startBotProcess(
   deploymentId: number,
   repoUrl: string,
-  envVars: Record<string, string>
+  envVars: Record<string, string>,
+  opts?: { restore?: boolean }
 ): Promise<{ pid: number }> {
   const deployPath = `/tmp/berahost_dep_${deploymentId}`;
 
@@ -605,12 +606,32 @@ export async function startBotProcess(
   intentionallyStopped.delete(deploymentId);
   stopRequested.delete(deploymentId);
 
-  // Update status to deploying. Clear any stale PID so the dashboard never
-  // shows a PID/uptime for a bot that is still cloning/installing.
-  await db
+  // Atomic cross-instance deploy claim. The in-memory guard above only
+  // sees this process; on a multi-instance host every instance boot runs
+  // auto-restore, so several instances redeployed the same bot seconds
+  // apart — each clone wiped the previous install before it finished,
+  // the bot briefly came online, sent its connection message, then died
+  // (deploy storm, 2026-12-13 deployment 8: a fresh deploy every ~11s).
+  // Claim by transitioning to "deploying" only when no other instance
+  // claimed within the last 5 minutes; losers skip silently. A stop
+  // (status "stopped") or a stale claim always lets a start through.
+  const claimed = await db
     .update(deploymentsTable)
     .set({ status: "deploying", pid: null, updatedAt: new Date() })
-    .where(eq(deploymentsTable.id, deploymentId));
+    .where(and(
+      eq(deploymentsTable.id, deploymentId),
+      opts?.restore
+        // Boot auto-restore: a bot marked running/deploying with a fresh
+        // updatedAt is alive on another instance — never redeploy it.
+        ? sql`(${deploymentsTable.status} NOT IN ('deploying', 'running') OR ${deploymentsTable.updatedAt} < now() - interval '5 minutes')`
+        : sql`(${deploymentsTable.status} <> 'deploying' OR ${deploymentsTable.updatedAt} < now() - interval '5 minutes')`,
+    ))
+    .returning({ id: deploymentsTable.id });
+  if (claimed.length === 0) {
+    startingDeployments.delete(deploymentId);
+    logger.warn({ deploymentId }, "[BERAHOST] startBotProcess skipped — another instance is already deploying this bot");
+    return { pid: -1 };
+  }
 
   await emitLog(deploymentId, `[BERAHOST] Deploying bot...`, "info");
 
