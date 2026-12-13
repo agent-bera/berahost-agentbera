@@ -2,7 +2,7 @@ import { spawn, exec, execSync, execFile, type ChildProcess } from "child_proces
 import { promisify } from "util";
 import path from "path";
 import fs from "fs/promises";
-import { db, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
+import { db, pool, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
@@ -1752,7 +1752,7 @@ try {
         leaseBlockedIds.delete(deploymentId);
         const attempts = (leaseBlockedAttempts.get(deploymentId) ?? 0) + 1;
         leaseBlockedAttempts.set(deploymentId, attempts);
-        if (attempts > 5) {
+        if (attempts > 20) {
           leaseBlockedAttempts.delete(deploymentId);
           releasePort(deploymentId);
           await db
@@ -1762,7 +1762,7 @@ try {
             .catch(() => {});
           await emitLog(
             deploymentId,
-            "[BERAHOST] Session lease is still held by another instance after 5 retries. Stop the other deployment (or wait for it to exit) and start this bot manually — starting it now would just take the session from the live bot and cause error 440.",
+            "[BERAHOST] Session lease is still held by another instance after 20 retries. Stop the other deployment (or wait for it to exit) and start this bot manually — starting it now would just take the session from the live bot and cause error 440.",
             "error"
           ).catch(() => {});
           return;
@@ -1771,7 +1771,7 @@ try {
         const leaseWaitMs = 95_000;
         await emitLog(
           deploymentId,
-          `[BERAHOST] ↻ Session lease still held — retrying in ${leaseWaitMs / 1000}s (attempt ${attempts}/5, lease TTL 90s)...`,
+          `[BERAHOST] ↻ Session lease still held — retrying in ${leaseWaitMs / 1000}s (attempt ${attempts}/20, lease TTL 90s)...`,
           "info"
         ).catch(() => {});
         const leaseTimer = setTimeout(async () => {
@@ -1792,6 +1792,13 @@ try {
               .from(botsTable)
               .where(eq(botsTable.id, row.botId));
             if (!bot) return;
+            // The lease holder may be this deployment's own zombie instance
+            // still heartbeating — kill leftovers in its directory first, or
+            // the lease never expires and every retry fails identically.
+            const killed = await killLeftoverDeploymentProcesses(deploymentId).catch(() => 0);
+            if (killed > 0) {
+              await emitLog(deploymentId, `[BERAHOST] Killed ${killed} leftover process(es) from a previous instance that was holding the session lease.`, "warn").catch(() => {});
+            }
             await startBotProcess(deploymentId, bot.repoUrl, envVars).catch((err) => {
               logger.error({ err, deploymentId }, "Restart after lease block failed");
             });
@@ -1934,6 +1941,107 @@ try {
   }
 }
 
+// Kill leftover processes belonging to a deployment directory. A restart
+// (or a deleted deployment whose process survived a platform freeze/restart)
+// can leave the previous bot instance alive and heartbeating its DB session
+// lease every 30 s, so the lease NEVER expires and every new instance exits
+// "Duplicate WhatsApp session blocked" (deployment 6, 2026-12-13). The lease
+// holder in that case is this deployment's own zombie — identified by its
+// working directory — and must be killed before a retry can acquire the lease.
+export async function killLeftoverDeploymentProcesses(deploymentId: number): Promise<number> {
+  const deployPath = `/tmp/berahost_dep_${deploymentId}`;
+  let killed = 0;
+  let entries: string[] = [];
+  try { entries = await fs.readdir("/proc"); } catch { return 0; }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    try {
+      const cwd = await fs.readlink(`/proc/${pid}/cwd`);
+      if (cwd !== deployPath && !cwd.startsWith(`${deployPath}/`)) continue;
+      try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch { /* already dead */ } }
+      killed++;
+    } catch { /* process vanished or not ours */ }
+  }
+  if (killed > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      try {
+        const cwd = await fs.readlink(`/proc/${pid}/cwd`);
+        if (cwd !== deployPath && !cwd.startsWith(`${deployPath}/`)) continue;
+        try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* already dead */ } }
+      } catch { /* gone */ }
+    }
+    logger.warn({ deploymentId, killed }, "Killed leftover deployment processes holding session lease");
+  }
+  return killed;
+}
+
+// Delete a deployment's database traces: its session lease, WhatsApp auth
+// rows, and bot state row — no session, no lease, no trace left (Bera,
+// 2026-12-13). Tenant id is derived exactly as the bot derives it
+// (BERA_TENANT_ID, else BERA_AUTH_SESSION_ID, else the .tenant-id marker in
+// the deployment directory). Only that tenant's rows are touched. Any
+// failure is logged and swallowed: cleanup must never block the delete.
+export async function cleanupDeploymentDatabaseTraces(
+  deploymentId: number,
+  envVars: Record<string, string> = {},
+): Promise<{ tenantId: string | null; deleted: Record<string, number> }> {
+  const deleted: Record<string, number> = {};
+  let tenantId = (envVars["BERA_TENANT_ID"] || envVars["BERA_AUTH_SESSION_ID"] || "").trim() || null;
+  if (!tenantId) {
+    try {
+      const marker = await fs.readFile(`/tmp/berahost_dep_${deploymentId}/Database/.tenant-id`, "utf8");
+      tenantId = marker.trim() || null;
+    } catch { /* deployment dir already gone */ }
+  }
+  if (!tenantId) {
+    logger.warn({ deploymentId }, "Delete cleanup: no tenant id found, skipping database trace cleanup");
+    return { tenantId: null, deleted };
+  }
+  const schema = (envVars["BERA_DB_SCHEMA"] || "berahost").trim();
+  if (!/^[a-z_][a-z0-9_]*$/.test(schema)) {
+    logger.warn({ deploymentId, schema }, "Delete cleanup: invalid BERA_DB_SCHEMA, skipping");
+    return { tenantId, deleted };
+  }
+  // Bot tables live in the berahost schema of the database the deployment
+  // was pointed at. When that is the platform database (the normal BeraHost
+  // setup) the platform pool reaches them; a deployment pointed at a
+  // different external DATABASE_URL keeps its traces there — say so honestly
+  // instead of silently claiming a clean delete.
+  const deploymentDbUrl = (envVars["DATABASE_URL"] || "").trim();
+  const platformDbUrl = (process.env.BERAHOST_DATABASE_URL ?? process.env.DATABASE_URL ?? "").trim();
+  if (deploymentDbUrl && platformDbUrl && deploymentDbUrl !== platformDbUrl) {
+    logger.warn({ deploymentId, tenantId }, "Delete cleanup: deployment uses an external DATABASE_URL; its lease/auth/state rows live there and were NOT deleted");
+    return { tenantId, deleted };
+  }
+  const targets: Array<[string, string]> = [
+    ["bera_session_leases", "session_id"],
+    ["bera_whatsapp_auth", "session_id"],
+    ["bera_state", "tenant_id"],
+  ];
+  for (const [table, column] of targets) {
+    try {
+      const result = await pool.query(
+        `DELETE FROM "${schema}"."${table}" WHERE "${column}" = $1`,
+        [tenantId],
+      );
+      deleted[table] = result.rowCount ?? 0;
+    } catch (err) {
+      // Table may not exist (bot never used DB auth) or DB unreachable —
+      // log and continue; the deployment delete proceeds regardless.
+      logger.warn({ err, deploymentId, tenantId, table }, "Delete cleanup: could not delete database traces");
+      deleted[table] = -1;
+    }
+  }
+  logger.info({ deploymentId, tenantId, deleted }, "Delete cleanup: database traces removed");
+  return { tenantId, deleted };
+}
+
 export async function stopBotProcess(deploymentId: number): Promise<void> {
   const proc = runningProcesses.get(deploymentId);
   stopRequested.add(deploymentId);
@@ -1998,6 +2106,12 @@ export async function stopBotProcess(deploymentId: number): Promise<void> {
     const deployPath = `/tmp/berahost_dep_${deploymentId}`;
     await saveSessionState(deploymentId, deployPath);
   }
+
+  // Directory-based fallback: kill any leftover process in this deployment's
+  // directory (e.g. a zombie instance still heartbeating its session lease
+  // after runningProcesses was lost in a platform restart/freeze). Without
+  // this, stop/delete leaves the lease held forever.
+  await killLeftoverDeploymentProcesses(deploymentId).catch(() => 0);
 
   // Port-based fallback: kill any orphaned process still holding the bot port
   // (covers cases where runningProcesses was lost after an API server restart).

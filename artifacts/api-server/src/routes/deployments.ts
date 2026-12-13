@@ -4,7 +4,7 @@ import { eq, and, desc, count, sql, inArray } from "drizzle-orm";
 
 import { requireAny } from "../middlewares/requireAuth";
 import { apiRateLimit } from "../lib/rateLimit";
-import { startBotProcess, stopBotProcess, getPairingCode, clearPairingCode } from "../lib/botProcess";
+import { startBotProcess, stopBotProcess, getPairingCode, clearPairingCode, cleanupDeploymentDatabaseTraces } from "../lib/botProcess";
 import { hashSessionId } from "../lib/auth";
 import { serializeBot } from "./bots";
 import { getPlan, isSubscriptionActive } from "../lib/subscriptions";
@@ -154,6 +154,9 @@ router.delete("/deployments/:id", requireAny("write"), async (req, res): Promise
   }
 
   await stopBotProcess(id);
+  // No trace left: remove this tenant's session lease, WhatsApp auth rows,
+  // and bot state row. Cleanup failure never blocks the delete.
+  await cleanupDeploymentDatabaseTraces(id, (dep.envVars as Record<string, string>) || {}).catch(() => {});
   await db.delete(deploymentsTable).where(eq(deploymentsTable.id, id));
   res.json({ message: "Deployment deleted" });
 });
