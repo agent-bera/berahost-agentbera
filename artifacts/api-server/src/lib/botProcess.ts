@@ -714,6 +714,16 @@ export async function startBotProcess(
           ...envVars,
           BERA_DB_AUTH_STATE: envVars["BERA_DB_AUTH_STATE"] ?? "1",
           BERA_DB_SESSION_LEASE: envVars["BERA_DB_SESSION_LEASE"] ?? "1",
+          // Generation fencing: every platform start is a newer generation
+          // than any previous instance, so the bot takes its session lease
+          // over immediately instead of waiting out a zombie's heartbeat.
+          // The zombie may live on a different host instance (or with a
+          // deleted cwd after reclone) where killLeftoverDeploymentProcesses
+          // cannot see it — deployment 7 stayed lease-blocked through
+          // attempts 3-5/20 after republish (2026-12-13). The zombie's next
+          // heartbeat matches no owner row and it exits itself. Platform
+          // owns the lifecycle: the newest start wins.
+          BERA_LEASE_GENERATION: String(Date.now()),
         };
         if (defaulted.length > 0) {
           await emitLog(
@@ -1958,7 +1968,8 @@ export async function killLeftoverDeploymentProcesses(deploymentId: number): Pro
     const pid = Number(entry);
     if (pid === process.pid) continue;
     try {
-      const cwd = await fs.readlink(`/proc/${pid}/cwd`);
+      // After a reclone the zombie cwd is deleted; readlink returns "<path> (deleted)".
+      const cwd = (await fs.readlink(`/proc/${pid}/cwd`)).replace(/ \(deleted\)$/, "");
       if (cwd !== deployPath && !cwd.startsWith(`${deployPath}/`)) continue;
       try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch { /* already dead */ } }
       killed++;
@@ -1971,7 +1982,8 @@ export async function killLeftoverDeploymentProcesses(deploymentId: number): Pro
       const pid = Number(entry);
       if (pid === process.pid) continue;
       try {
-        const cwd = await fs.readlink(`/proc/${pid}/cwd`);
+        // After a reclone the zombie cwd is deleted; readlink returns "<path> (deleted)".
+        const cwd = (await fs.readlink(`/proc/${pid}/cwd`)).replace(/ \(deleted\)$/, "");
         if (cwd !== deployPath && !cwd.startsWith(`${deployPath}/`)) continue;
         try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* already dead */ } }
       } catch { /* gone */ }
