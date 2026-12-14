@@ -212,7 +212,7 @@ router.post("/deployments/:id/start", requireAny("write"), async (req, res): Pro
     .where(eq(deploymentsTable.id, id))
     .returning();
 
-  startBotProcess(dep.id, bot.repoUrl, envVars).catch((err) => {
+  startBotProcess(dep.id, bot.repoUrl, envVars, { preClaimed: true }).catch((err) => {
     req.log.error({ err, deploymentId: dep.id }, "Bot start failed");
   });
 

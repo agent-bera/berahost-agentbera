@@ -583,7 +583,7 @@ export async function startBotProcess(
   deploymentId: number,
   repoUrl: string,
   envVars: Record<string, string>,
-  opts?: { restore?: boolean }
+  opts?: { restore?: boolean; preClaimed?: boolean }
 ): Promise<{ pid: number }> {
   const deployPath = `/tmp/berahost_dep_${deploymentId}`;
 
@@ -615,7 +615,11 @@ export async function startBotProcess(
   // Claim by transitioning to "deploying" only when no other instance
   // claimed within the last 60 seconds; losers are logged and skip. A stop
   // (status "stopped") or a stale claim always lets a start through.
-  const claimed = await db
+  // preClaimed: the start route already transitioned the row to
+  // "deploying" atomically; claiming again here would see its own fresh
+  // deploying row and refuse every manual start (deployment 21,
+  // 2026-12-14: stop→start always "claim held", bot never came back).
+  const claimed = opts?.preClaimed ? [{ id: deploymentId }] : await db
     .update(deploymentsTable)
     .set({ status: "deploying", pid: null, updatedAt: new Date() })
     .where(and(
