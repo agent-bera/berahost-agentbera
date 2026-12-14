@@ -102,6 +102,20 @@ async function saveSessionState(deploymentId: number, deployPath: string): Promi
     const authDirs = await findBaileysAuthDirs(deployPath);
     if (authDirs.length === 0) return; // no Baileys session here
 
+    // Only archive a REGISTERED session. Saving mid-pairing creds
+    // (registered=false) and restoring them over a live paired session
+    // is what put deployment 25 into a pairing-code/401 loop on
+    // 2026-12-14: every redeploy restored stale unregistered creds,
+    // the bot requested a new code, got 401, cleared the session.
+    let registered = false;
+    for (const dir of authDirs) {
+      try {
+        const creds = JSON.parse(await fs.readFile(path.join(dir, "creds.json"), "utf8"));
+        if (creds?.registered) registered = true;
+      } catch { /* unreadable creds — treat as unregistered */ }
+    }
+    if (!registered) return;
+
     // Build the combined file archive
     const files: Record<string, string> = {};
     for (const dir of authDirs) {
@@ -162,6 +176,15 @@ async function restoreSessionState(deploymentId: number, deployPath: string): Pr
     let archive: { files?: Record<string, string> };
     try { archive = JSON.parse(backup.sessionData); } catch { return false; }
     if (!archive.files || Object.keys(archive.files).length === 0) return false;
+    // Never restore an unregistered (mid-pairing) archive over whatever
+    // session is on disk — that forces a fresh pairing code every start.
+    const credsEntry = Object.entries(archive.files).find(([k]) => k.endsWith("creds.json"));
+    if (credsEntry) {
+      try {
+        const creds = JSON.parse(Buffer.from(credsEntry[1], "base64").toString("utf8"));
+        if (!creds?.registered) return false;
+      } catch { return false; }
+    }
 
     let restoredCount = 0;
     for (const [relPath, b64] of Object.entries(archive.files)) {
@@ -1393,6 +1416,8 @@ try {
             lower.includes("wolfbot — connected") ||
             lower.includes("auto-reconnected successfully") ||
             lower.includes("whatsapp: connected") ||
+            lower.includes("online as ") ||
+            lower.includes("armed and ready") ||
             (lower.includes("connected") && lower.includes("active"))
           )
         ) {

@@ -357,6 +357,7 @@ async function restoreRunningBots() {
       envVars: deploymentsTable.envVars,
       botId: deploymentsTable.botId,
       restartCount: deploymentsTable.restartCount,
+      updatedAt: deploymentsTable.updatedAt,
     })
     .from(deploymentsTable)
     .where(inArray(deploymentsTable.status, ["running", "deploying"]));
@@ -369,6 +370,15 @@ async function restoreRunningBots() {
   logger.info({ count: runningDeps.length }, "Restoring bots from previous session...");
 
   for (const dep of runningDeps) {
+    // Every platform instance runs this on boot. A deployment touched in
+    // the last 90 s is already being deployed/run by another instance —
+    // restoring it again launches a second socket on the same session
+    // (401/440, pairing-code loop, deployment 25 on 2026-12-14). Manual
+    // starts are unaffected: they always deploy.
+    if (dep.updatedAt && Date.now() - new Date(dep.updatedAt).getTime() < 90_000) {
+      logger.info({ deploymentId: dep.id }, "Skipping auto-restore: deployment recently active on another instance");
+      continue;
+    }
     try {
       const [owner] = await db.select({ subscriptionPlan: usersTable.subscriptionPlan, subscriptionExpiresAt: usersTable.subscriptionExpiresAt, isBanned: usersTable.isBanned, isAdmin: usersTable.isAdmin }).from(usersTable).where(eq(usersTable.id, dep.userId));
       if (!owner || owner.isBanned || (!owner.isAdmin && (!owner.subscriptionExpiresAt || owner.subscriptionExpiresAt <= new Date() || owner.subscriptionPlan === "free"))) {
