@@ -3,7 +3,7 @@ import { promisify } from "util";
 import path from "path";
 import fs from "fs/promises";
 import { db, pool, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, ne } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
 import { patchReconnectBackoff } from "./reconnectBackoff";
@@ -97,7 +97,19 @@ async function readAuthDirToArchive(
  * Scan the deployment directory for Baileys session files and persist the
  * full archive to the DB, replacing the previous active backup.
  */
+const sessionSaveInFlight = new Map<number, Promise<void>>();
+
 async function saveSessionState(deploymentId: number, deployPath: string): Promise<void> {
+  const existing = sessionSaveInFlight.get(deploymentId);
+  if (existing) return existing;
+  const run = saveSessionStateInner(deploymentId, deployPath).finally(() => {
+    sessionSaveInFlight.delete(deploymentId);
+  });
+  sessionSaveInFlight.set(deploymentId, run);
+  return run;
+}
+
+async function saveSessionStateInner(deploymentId: number, deployPath: string): Promise<void> {
   try {
     const authDirs = await findBaileysAuthDirs(deployPath);
     if (authDirs.length === 0) return; // no Baileys session here
@@ -129,20 +141,19 @@ async function saveSessionState(deploymentId: number, deployPath: string): Promi
       .where(eq(deploymentsTable.id, deploymentId));
     if (!dep) return;
 
-    // Deactivate previous backups for this deployment
-    await db
-      .update(sessionBackupsTable)
-      .set({ isActive: false })
-      .where(eq(sessionBackupsTable.deploymentId, deploymentId));
-
-    // Insert fresh backup
-    await db.insert(sessionBackupsTable).values({
+    // Insert fresh backup first, then deactivate the previous ones, so a
+    // concurrent/failed save never leaves zero or an older archive active.
+    const [inserted] = await db.insert(sessionBackupsTable).values({
       deploymentId,
       userId: dep.userId,
       sessionData: JSON.stringify({ files, savedAt: new Date().toISOString() }),
       sessionLabel: `auto-${new Date().toISOString()}`,
       isActive: true,
-    });
+    }).returning({ id: sessionBackupsTable.id });
+    await db
+      .update(sessionBackupsTable)
+      .set({ isActive: false })
+      .where(and(eq(sessionBackupsTable.deploymentId, deploymentId), ne(sessionBackupsTable.id, inserted.id)));
 
     logger.info({ deploymentId, fileCount: Object.keys(files).length }, "[BERAHOST] Full Baileys session saved to DB");
   } catch (err) {
@@ -159,6 +170,16 @@ async function saveSessionState(deploymentId: number, deployPath: string): Promi
  */
 async function restoreSessionState(deploymentId: number, deployPath: string): Promise<boolean> {
   try {
+    const liveDirs = await findBaileysAuthDirs(deployPath);
+    for (const dir of liveDirs) {
+      try {
+        const creds = JSON.parse(await fs.readFile(path.join(dir, "creds.json"), "utf8"));
+        if (creds?.registered) {
+          logger.info({ deploymentId }, "[BERAHOST] Live registered session on disk — skipping archive restore (no ratchet rewind)");
+          return false;
+        }
+      } catch { /* unreadable creds — archive restore may repair it */ }
+    }
     const [backup] = await db
       .select({ sessionData: sessionBackupsTable.sessionData })
       .from(sessionBackupsTable)
