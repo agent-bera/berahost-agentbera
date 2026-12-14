@@ -613,7 +613,7 @@ export async function startBotProcess(
   // the bot briefly came online, sent its connection message, then died
   // (deploy storm, 2026-12-13 deployment 8: a fresh deploy every ~11s).
   // Claim by transitioning to "deploying" only when no other instance
-  // claimed within the last 5 minutes; losers skip silently. A stop
+  // claimed within the last 60 seconds; losers are logged and skip. A stop
   // (status "stopped") or a stale claim always lets a start through.
   const claimed = await db
     .update(deploymentsTable)
@@ -623,13 +623,14 @@ export async function startBotProcess(
       opts?.restore
         // Boot auto-restore: a bot marked running/deploying with a fresh
         // updatedAt is alive on another instance — never redeploy it.
-        ? sql`(${deploymentsTable.status} NOT IN ('deploying', 'running') OR ${deploymentsTable.updatedAt} < now() - interval '5 minutes')`
-        : sql`(${deploymentsTable.status} <> 'deploying' OR ${deploymentsTable.updatedAt} < now() - interval '5 minutes')`,
+        ? sql`(${deploymentsTable.status} NOT IN ('deploying', 'running') OR ${deploymentsTable.updatedAt} < now() - interval '60 seconds')`
+        : sql`(${deploymentsTable.status} <> 'deploying' OR ${deploymentsTable.updatedAt} < now() - interval '60 seconds')`,
     ))
     .returning({ id: deploymentsTable.id });
   if (claimed.length === 0) {
     startingDeployments.delete(deploymentId);
-    logger.warn({ deploymentId }, "[BERAHOST] startBotProcess skipped — another instance is already deploying this bot");
+    logger.warn({ deploymentId }, "[BERAHOST] startBotProcess refused — deploy claim held by another instance (60s lock)");
+    await emitLog(deploymentId, "[BERAHOST] Start refused: another instance holds the deploy claim (60s lock). Wait a minute and start again if the bot does not come up.", "warn").catch(() => {});
     return { pid: -1 };
   }
 
@@ -823,7 +824,7 @@ export async function startBotProcess(
     // means subsequent deploys of the same bot skip the full npm download.
     // Hard links inside /tmp are instantaneous — no actual data copy, just
     // new directory entries pointing to the same inodes.
-    const cacheKey = `bot_${depInfo?.botId ?? "0"}`;
+    const cacheKey = `bot_${depInfo?.botId ?? "0"}_${process.platform}-${process.arch}`;
     const nmCacheDir = `/tmp/berahost_nm_cache/${cacheKey}`;
     // When the dependency fingerprint matches, restore node_modules via hard links
     // and skip dependency resolution entirely.
@@ -907,9 +908,9 @@ export async function startBotProcess(
       `  if node --input-type=commonjs -e "try{require('./node_modules/sharp');}catch(e){process.exit(1);}" 2>/dev/null; then`,
       `    echo "[BERAHOST] ./node_modules/sharp already working — skipping"`,
       `  else`,
-      `    echo "[BERAHOST] sharp binary invalid or missing — reinstalling for linux-x64..."`,
+      `    echo "[BERAHOST] sharp binary invalid or missing — reinstalling for ${process.platform}-${process.arch}..."`,
       `    if [ -d "./node_modules/sharp" ]; then`,
-      `      if ! (cd ./node_modules/sharp && timeout 180 env npm_config_platform=linux npm_config_arch=x64 npm_config_registry=https://registry.npmjs.org npm run install 2>&1); then`,
+      `      if ! (cd ./node_modules/sharp && timeout 180 env npm_config_platform=${process.platform} npm_config_arch=${process.arch} npm_config_registry=https://registry.npmjs.org npm run install 2>&1); then`,
       `        echo "[BERAHOST] WARNING: sharp native repair failed or timed out; continuing without full-tree reinstall."`,
       `      fi`,
       `    fi`,
@@ -1746,7 +1747,7 @@ try {
         leaseBlockedIds.delete(deploymentId);
         const attempts = (leaseBlockedAttempts.get(deploymentId) ?? 0) + 1;
         leaseBlockedAttempts.set(deploymentId, attempts);
-        if (attempts > 20) {
+        if (attempts > 5) {
           leaseBlockedAttempts.delete(deploymentId);
           releasePort(deploymentId);
           await db
@@ -1756,7 +1757,7 @@ try {
             .catch(() => {});
           await emitLog(
             deploymentId,
-            "[BERAHOST] Session lease is still held by another instance after 20 retries. Stop the other deployment (or wait for it to exit) and start this bot manually — starting it now would just take the session from the live bot and cause error 440.",
+            "[BERAHOST] Session lease is still held by another instance after 5 retries. Stop the other deployment (or wait for it to exit) and start this bot manually — starting it now would just take the session from the live bot and cause error 440.",
             "error"
           ).catch(() => {});
           return;
@@ -1765,7 +1766,7 @@ try {
         const leaseWaitMs = 95_000;
         await emitLog(
           deploymentId,
-          `[BERAHOST] ↻ Session lease still held — retrying in ${leaseWaitMs / 1000}s (attempt ${attempts}/20, lease TTL 90s)...`,
+          `[BERAHOST] ↻ Session lease still held — retrying in ${leaseWaitMs / 1000}s (attempt ${attempts}/5, lease TTL 90s)...`,
           "info"
         ).catch(() => {});
         const leaseTimer = setTimeout(async () => {
