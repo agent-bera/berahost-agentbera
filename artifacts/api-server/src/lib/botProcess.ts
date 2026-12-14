@@ -3,7 +3,7 @@ import { promisify } from "util";
 import path from "path";
 import fs from "fs/promises";
 import { db, pool, deploymentsTable, botLogsTable, sessionBackupsTable } from "@workspace/db";
-import { eq, and, desc, sql } from "drizzle-orm";
+import { eq, and, desc } from "drizzle-orm";
 import { logger } from "./logger";
 import { BOT_LAUNCH_MARKER, isBotLaunchLine, botPortForDeployment, formatEnvFile, userDatabaseEnv } from "./deploymentStatus";
 import { patchReconnectBackoff } from "./reconnectBackoff";
@@ -583,7 +583,6 @@ export async function startBotProcess(
   deploymentId: number,
   repoUrl: string,
   envVars: Record<string, string>,
-  opts?: { restore?: boolean; preClaimed?: boolean }
 ): Promise<{ pid: number }> {
   const deployPath = `/tmp/berahost_dep_${deploymentId}`;
 
@@ -606,37 +605,12 @@ export async function startBotProcess(
   intentionallyStopped.delete(deploymentId);
   stopRequested.delete(deploymentId);
 
-  // Atomic cross-instance deploy claim. The in-memory guard above only
-  // sees this process; on a multi-instance host every instance boot runs
-  // auto-restore, so several instances redeployed the same bot seconds
-  // apart — each clone wiped the previous install before it finished,
-  // the bot briefly came online, sent its connection message, then died
-  // (deploy storm, 2026-12-13 deployment 8: a fresh deploy every ~11s).
-  // Claim by transitioning to "deploying" only when no other instance
-  // claimed within the last 60 seconds; losers are logged and skip. A stop
-  // (status "stopped") or a stale claim always lets a start through.
-  // preClaimed: the start route already transitioned the row to
-  // "deploying" atomically; claiming again here would see its own fresh
-  // deploying row and refuse every manual start (deployment 21,
-  // 2026-12-14: stop→start always "claim held", bot never came back).
-  const claimed = opts?.preClaimed ? [{ id: deploymentId }] : await db
+  // No deploy claim lock: a start always deploys, as BeraHost originally
+  // behaved (owner direction 2026-12-14). Just mark the row deploying.
+  await db
     .update(deploymentsTable)
     .set({ status: "deploying", pid: null, updatedAt: new Date() })
-    .where(and(
-      eq(deploymentsTable.id, deploymentId),
-      opts?.restore
-        // Boot auto-restore: a bot marked running/deploying with a fresh
-        // updatedAt is alive on another instance — never redeploy it.
-        ? sql`(${deploymentsTable.status} NOT IN ('deploying', 'running') OR ${deploymentsTable.updatedAt} < now() - interval '60 seconds')`
-        : sql`(${deploymentsTable.status} <> 'deploying' OR ${deploymentsTable.updatedAt} < now() - interval '60 seconds')`,
-    ))
-    .returning({ id: deploymentsTable.id });
-  if (claimed.length === 0) {
-    startingDeployments.delete(deploymentId);
-    logger.warn({ deploymentId }, "[BERAHOST] startBotProcess refused — deploy claim held by another instance (60s lock)");
-    await emitLog(deploymentId, "[BERAHOST] Start refused: another instance holds the deploy claim (60s lock). Wait a minute and start again if the bot does not come up.", "warn").catch(() => {});
-    return { pid: -1 };
-  }
+    .where(eq(deploymentsTable.id, deploymentId));
 
   await emitLog(deploymentId, `[BERAHOST] Deploying bot...`, "info");
 

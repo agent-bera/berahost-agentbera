@@ -392,7 +392,7 @@ async function restoreRunningBots() {
       }
 
       logger.info({ deploymentId: dep.id }, "Restoring bot process...");
-      await startBotProcess(dep.id, bot.repoUrl, (dep.envVars as Record<string, string>) ?? {}, { restore: true });
+      await startBotProcess(dep.id, bot.repoUrl, (dep.envVars as Record<string, string>) ?? {});
       logger.info({ deploymentId: dep.id }, "Bot restored successfully");
     } catch (err) {
       logger.error({ err, deploymentId: dep.id }, "Failed to restore bot, marking as crashed");
