@@ -738,47 +738,17 @@ export async function startBotProcess(
     // Assign a collision-free port from the pool (3100-5999 = 2900 slots)
     const botPort = allocatePort(deploymentId);
 
-    // ─── DB-backed WhatsApp auth + session lease, on by default ────────────
-    // cloud-bera-family bots (setenv.js mentions BERA_DB_AUTH_STATE) keep
-    // their WhatsApp creds in local session files unless these are set — so
-    // every redeploy/reclone wipes the session and forces a re-pair, and a
-    // second live socket causes error 440 instead of being blocked. Default
-    // both to "1": encrypted Postgres auth state (survives redeploys) + a
-    // 90 s lease that blocks a duplicate instance at startup. An explicit
-    // user value — including "0" to opt out — always wins. Other bots never
-    // see these names (detection requires setenv.js to mention them).
+    // ─── DB-backed WhatsApp auth + session lease: OPT-IN ONLY ────────────
+    // 2026-12-15 (deployment 30): forcing BERA_DB_AUTH_STATE=1 /
+    // BERA_DB_SESSION_LEASE=1 on cloud-bera-family bots broke restored
+    // sessions — fresh pair worked, restart froze at makeWASocket with no
+    // connection.update, while the plain-file-auth bera-ai bot worked.
+    // cloud-bera now matches bera-ai: plain file auth, session archive
+    // restore. Only pass these through when the user explicitly set them;
+    // generation fencing still injected for lease users.
     let effectiveEnv = envVars;
-    try {
-      const setenv = await fs.readFile(path.join(deployPath, "setenv.js"), "utf8");
-      if (setenv.includes("BERA_DB_AUTH_STATE")) {
-        const defaulted: string[] = [];
-        if (envVars["BERA_DB_AUTH_STATE"] == null) defaulted.push("BERA_DB_AUTH_STATE=1");
-        if (envVars["BERA_DB_SESSION_LEASE"] == null) defaulted.push("BERA_DB_SESSION_LEASE=1");
-        effectiveEnv = {
-          ...envVars,
-          BERA_DB_AUTH_STATE: envVars["BERA_DB_AUTH_STATE"] ?? "1",
-          BERA_DB_SESSION_LEASE: envVars["BERA_DB_SESSION_LEASE"] ?? "1",
-          // Generation fencing: every platform start is a newer generation
-          // than any previous instance, so the bot takes its session lease
-          // over immediately instead of waiting out a zombie's heartbeat.
-          // The zombie may live on a different host instance (or with a
-          // deleted cwd after reclone) where killLeftoverDeploymentProcesses
-          // cannot see it — deployment 7 stayed lease-blocked through
-          // attempts 3-5/20 after republish (2026-12-13). The zombie's next
-          // heartbeat matches no owner row and it exits itself. Platform
-          // owns the lifecycle: the newest start wins.
-          BERA_LEASE_GENERATION: String(Date.now()),
-        };
-        if (defaulted.length > 0) {
-          await emitLog(
-            deploymentId,
-            `[BERAHOST] DB-backed WhatsApp auth + session lease on by default (${defaulted.join(", ")}). The session now survives redeploys and a second instance is blocked instead of causing error 440. Set either to 0 in env vars to opt out.`,
-            "info"
-          ).catch(() => {});
-        }
-      }
-    } catch {
-      // No setenv.js — not a cloud-bera-family bot, leave env untouched.
+    if (envVars["BERA_DB_SESSION_LEASE"] === "1" || envVars["BERA_DB_AUTH_STATE"] === "1") {
+      effectiveEnv = { ...envVars, BERA_LEASE_GENERATION: String(Date.now()) };
     }
 
     // Write .env file so the bot and any child process managers can read it
@@ -1340,7 +1310,10 @@ try {
       `fi`,
       // Apply gifted-baileys AES-GCM patch (only modifies files if needed; safe to re-run)
       `echo "[BERAHOST] Applying library patches..."`,
-      `node .berahost_gifted_baileys_patch.cjs 2>/dev/null || true`,
+      // AES-GCM patch exists for Node 24 strictness only; on Node <24 it
+      // monkey-patches Baileys noise.decodeFrame for no benefit and is a
+      // restored-session freeze suspect (deployment 30, 2026-12-15).
+      `if [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 24 ]; then node .berahost_gifted_baileys_patch.cjs 2>/dev/null || true; else echo "[BERAHOST] AES-GCM patch skipped (Node < 24)"; fi`,
       // Apply cloud-bera reconnect-backoff patch (only modifies
       // Connection/start.js when the exact patterns match; safe to re-run)
       `node .berahost_reconnect_backoff_patch.cjs 2>/dev/null || true`,
